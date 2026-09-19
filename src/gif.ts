@@ -202,7 +202,7 @@ const GIFSpec = {
 };
 
 class GIFFrame extends Image {
-	constructor(img: bin.ReadType<typeof GIFImage>, public delay: number, globalPalette: bin.typedArray.TypedElement<typeof Pixel24Array>) {
+	constructor(img: bin.ReadType<typeof GIFImage>, public delay: number, globalPalette: bin.typedArray.TypedArray<bin.typedArray.TypedElement<typeof Pixel24Array>>) {
 		const {width, height} = img;
 		super('2d', width, height, {
 			I: {

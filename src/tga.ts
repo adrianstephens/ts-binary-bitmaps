@@ -43,7 +43,7 @@ function decodeRLE(raw: Uint8Array, bytesPerPixel: number, numPixels: number): U
 	return out;
 }
 
-function RLEPixels<T extends bin.typedArray.TypedArray<any>>(arrayType: bin.typedArray.TypedArrayConstructor<T>) {
+function RLEPixels<T>(arrayType: bin.typedArray.TypedArrayConstructor<T>) {
 	const bpp = arrayType.BYTES_PER_ELEMENT!;
 	return {pixels: bin.as(bin.Remainder, (raw: Uint8Array, s) => {
 		const {width, height} = s.obj.obj;
@@ -51,7 +51,7 @@ function RLEPixels<T extends bin.typedArray.TypedArray<any>>(arrayType: bin.type
 	})};
 }
 
-function rawPixels<T extends bin.typedArray.TypedArray<any>>(arrayType: bin.typedArray.TypedArrayConstructor<T>) {
+function rawPixels<T>(arrayType: bin.typedArray.TypedArrayConstructor<T>) {
 	return {pixels: bin.Buffer(s => s.obj.obj.width * s.obj.obj.height, arrayType)};
 }
 
