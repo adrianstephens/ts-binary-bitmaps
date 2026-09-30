@@ -21,7 +21,6 @@
 		"README.md"
 	],
 	"scripts": {
-		"prepare": "ts-patch install && copy-file node_modules/@isopodlabs/binary/scripts/transform.ts scripts/transform.ts",
 		"build": "tsc",
 		"watch": "tsc --watch -p ./",
 		"lint": "eslint \"src/**/*.ts\"",

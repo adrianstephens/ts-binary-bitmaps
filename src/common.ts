@@ -23,23 +23,56 @@ export function to255(bits: number) : bin.bitfields.BitAdapter<number, number> {
 	};
 }
 
+// The arrays samples can be asked for in (Options.array), and what the conversions write: an integer array's samples
+// span its whole range (0..255, 0..65535), a float array's 0..1.
+export type Samples = bin.typedArray.TypedArray<number>;//Uint8Array | Uint16Array | Float32Array;
+export type SamplesConstructor = bin.typedArray.TypedArrayConstructor<number>;//Uint8ArrayConstructor | Uint16ArrayConstructor | Float32ArrayConstructor;
+
+// the value full brightness is in an array of that type: what an absent alpha is filled with, and what a sample is
+// scaled by moving from one type to another
+export function sampleMax(like: ArrayLike<number> | SamplesConstructor) {
+	return like === Uint16Array || like instanceof Uint16Array ? 65535
+		: like === Float32Array || like instanceof Float32Array || like instanceof Float64Array ? 1
+		: 255;
+}
+// an empty array of the same type as `like`, so a conversion keeps whatever depth it was given
+export function samplesLike(like: ArrayLike<number>, length: number): Samples {
+	return like instanceof Uint16Array ? new Uint16Array(length) : like instanceof Float32Array ? new Float32Array(length) : new Uint8Array(length);
+}
+// a sample of `value` in an array of `max`'s type: rounded into an integer one, kept as it is in a float one
+function toSample(value: number, max: number) {
+	return max === 1 ? value : Math.min(max, Math.max(0, Math.round(value)));
+}
+
+// A result in the array the options asked for, its samples rescaled if it came in another: every format can then be
+// asked for floats or 16 bits, whether or not it stores them. Palette indices are never scaled.
+export function toArray(result: Result, array?: SamplesConstructor): Result {
+	if (!array || result.plane === 'I')//result.pixels instanceof array || 
+		return result;
+	const from = sampleMax(result.pixels), to = sampleMax(array), src = result.pixels;
+	const out = new array(src.length);
+	for (let i = 0; i < src.length; i++)
+		out[i] = toSample(src[i] * to / from, to);
+	return {...result, pixels: out};
+}
+
 export function mipSize(size: number, mip: number) {
 	return Math.max(1, (size + (1 << mip) - 1) >> mip);
 }
 
-export function ycocgToRgb(pixels: Uint8Array, i: number, Y: number, Co: number, Cg: number) {
+export function ycocgToRgb(pixels: Samples, i: number, Y: number, Co: number, Cg: number) {
 	pixels[i + 0] = clamp8(Y + Co - Cg);
 	pixels[i + 1] = clamp8(Y + Cg);
 	pixels[i + 2] = clamp8(Y - Co - Cg);
 }
 
-export function ycbcrToRgb(pixels: Uint8Array, i: number, Y: number, Cb: number, Cr: number) {
+export function ycbcrToRgb(pixels: Samples, i: number, Y: number, Cb: number, Cr: number) {
 	pixels[i + 0] = clamp8((Y + 1.402 * Cr + 0.5) | 0);
 	pixels[i + 1] = clamp8((Y - 0.344136 * Cb - 0.714136 * Cr + 0.5) | 0);
 	pixels[i + 2] = clamp8((Y + 1.772 * Cb + 0.5) | 0);
 }
 
-export function cmykToRgb(pixels: Uint8Array, i: number, c: number, m: number, y: number, k: number) {
+export function cmykToRgb(pixels: Samples, i: number, c: number, m: number, y: number, k: number) {
 	pixels[i + 0] = 255 - (c + k) / 2;
 	pixels[i + 1] = 255 - (m + k) / 2;
 	pixels[i + 2] = 255 - (y + k) / 2;
@@ -58,28 +91,28 @@ export function labToXYZ(l: number, a: number, b: number) {
 		Z:	1.08883 * (z3 > 0.008856 ? z3 : (z - 16 / 116) / 7.787)
 	};
 }
-export function XYZToRgb(pixels: Uint8Array, i: number, X: number, Y: number, Z: number) {
+export function XYZToRgb(pixels: Samples, i: number, X: number, Y: number, Z: number) {
 	pixels[i + 0] = gamma8(X * 3.2406 + Y * -1.5372 + Z * -0.4986);
 	pixels[i + 1] = gamma8(X * -0.9689 + Y * 1.8758 + Z * 0.0415);
 	pixels[i + 2] = gamma8(X * 0.0557 + Y * -0.2040 + Z * 1.0570);
 }
 
-export function labToRgb(pixels: Uint8Array, i: number, l: number, a: number, b: number) {
+export function labToRgb(pixels: Samples, i: number, l: number, a: number, b: number) {
 	const {X, Y, Z} = labToXYZ(l, a, b);
 	XYZToRgb(pixels, i, X, Y, Z);
 }
 
-export function greyToRgb(pixels: Uint8Array, i: number, Y: number) {
+export function greyToRgb(pixels: Samples, i: number, Y: number) {
 	pixels[i + 0] = Y;
 	pixels[i + 1] = Y;
 	pixels[i + 2] = Y;
 }
-export function putRgb(pixels: Uint8Array, i: number, r: number, g: number, b: number) {
+export function putRgb(pixels: Samples, i: number, r: number, g: number, b: number) {
 	pixels[i + 0] = r;
 	pixels[i + 1] = g;
 	pixels[i + 2] = b;
 }
-export function putRgba(pixels: Uint8Array, i: number, r: number, g: number, b: number, a: number) {
+export function putRgba(pixels: Samples, i: number, r: number, g: number, b: number, a: number) {
 	pixels[i + 0] = r;
 	pixels[i + 1] = g;
 	pixels[i + 2] = b;
@@ -108,6 +141,12 @@ export type PlaneType<K extends PlaneName> =
 
 export interface Options {
 	plane:	PlaneName;
+	// the array the samples come in, a Uint8Array by default: a Uint16Array spans 0..65535 and a Float32Array 0..1, so a
+	// format that stores more than 8 bits (a 16-bit PNG) can give all of them, and any format can give floats
+	array?:	SamplesConstructor;
+	// the weights a 'Y' is made from r, g and b with, for an image with no Y of its own: rec601 (0.299, 0.587, 0.114,
+	// as JPEG's YCbCr has) by default, or rec709 (0.2126, 0.7152, 0.0722, sRGB's)
+	luma?:	'rec601' | 'rec709';
 	time?:	number;
 	layer?: number | string;
 	mip?:	number;
@@ -155,7 +194,7 @@ export class Image {
 				pixels: bin.typedArray.concatenate(results.map(r => r!.pixels)),
 			};
 		}
-		return getPixels(this, options, this.unpalette);
+		return toArray(await getPixels(this, options, this.unpalette), options.array);
 	}
 	getLayer(_layer: string | number): Image| undefined {
 		return undefined;
@@ -165,7 +204,7 @@ export class Image {
 function upsamplePlane(result: Result, width: number, height: number): ArrayLike<number> {
 	if (result.width === width && result.height === height)
 		return result.pixels;
-	const out = new Uint8Array(width * height);
+	const out = samplesLike(result.pixels, width * height);
 	for (let y = 0; y < height; y++) {
 		const sy = Math.floor(y * result.height / height);
 		for (let x = 0; x < width; x++) {
@@ -176,14 +215,14 @@ function upsamplePlane(result: Result, width: number, height: number): ArrayLike
 	return out;
 }
 
-type Converter = (out: Uint8Array, j: number, ...args: number[])=>void;
+type Converter = (out: Samples, j: number, ...args: number[])=>void;
 
 export async function convertInterleaved(outName: PlaneName, plane: Plane, outBpp: number, options: Options, converter: Converter) {
 	const width		= plane.width, height = plane.height;
 	const numPixels	= width * height;
 	const inPixels	= await plane.getPixels!(options);
 	const inBpp		= inPixels.length / numPixels;
-	const outPixels	= new Uint8Array(numPixels * outBpp);
+	const outPixels	= samplesLike(inPixels, numPixels * outBpp);
 	for (let i = 0; i < numPixels; i++) {
 		const s = i * inBpp;
 		converter(outPixels, i * outBpp, inPixels[s], inPixels[s+1], inPixels[s+2], inPixels[s+3]);
@@ -197,16 +236,17 @@ export async function convertPlanes(outName: PlaneName, planes: Plane[], width: 
 	const inPixels	= await Promise.all(planes.map(plane =>
 		plane.getPixels!(options).then(pixels => upsamplePlane({plane: '?', width: plane.width, height: plane.height, pixels}, width, height))
 	));
-	const outPixels		= new Uint8Array(numPixels * outBpp);
+	const outPixels		= samplesLike(inPixels[0], numPixels * outBpp);
 	for (let i = 0; i < numPixels; i++)
-		converter(outPixels, i * outBpp, inPixels[0][i], inPixels[1][i], inPixels[2][i], inPixels[3]?.[i]);
+		converter(outPixels, i * outBpp, inPixels[0][i], inPixels[1]?.[i], inPixels[2]?.[i], inPixels[3]?.[i]);		// one plane (grey) up to four
 	return {plane: outName, width, height, pixels: outPixels};
 }
 
 export async function fillChannel(result: Result, bpp: number, alpha: bin.typedArray.TypedArray<number> | number, chan: number) {
 	if (typeof alpha === 'number') {
+		const max = sampleMax(result.pixels);
 		for (let j = chan; j < result.pixels.length; j += bpp)
-			result.pixels[j] = 255;
+			result.pixels[j] = max;
 	} else {
 		for (let i = 0, j = chan; j < alpha.length; i++, j += bpp)
 			result.pixels[j] = alpha[i];
@@ -223,7 +263,7 @@ function subPlane(image: Image, name: PlaneName): Plane | undefined {
 			return {width: plane.width, height: plane.height, getPixels: async (options) => {
 				const src = await plane.getPixels!(options);
 				const numpixels = plane.width * plane.height;
-				const out = new Uint8Array(numpixels);
+				const out = samplesLike(src, numpixels);
 				for (let i = 0, j = index; i < numpixels; i++, j += chans.length)
 					out[i] = src[j];
 				return out;
@@ -243,6 +283,11 @@ function getPlanes<T extends PlaneName[]>(image: Image, names: T) {
 	return result;
 }
 
+const LUMA = {
+	rec601:	[0.299, 0.587, 0.114],
+	rec709:	[0.2126, 0.7152, 0.0722],
+};
+
 export async function getPixels(image: Image, options: Options, unpalette?: (color: number) => [number, number, number]): Promise<Result> {
 	const plane = image.planes[options.plane] ?? subPlane(image, options.plane);
 	if (plane)
@@ -253,7 +298,7 @@ export async function getPixels(image: Image, options: Options, unpalette?: (col
 	if (options.plane === 'RGBA' || options.plane === 'RGB') {
 		const bpp = options.plane === 'RGBA' ? 4 : 3;
 		if (image.planes.RGB)
-			return convertInterleaved(options.plane, image.planes.RGB, bpp, options, (out, j, r, g, b) => putRgba(out, j, r, g, b, 255));
+			return convertInterleaved(options.plane, image.planes.RGB, bpp, options, (out, j, r, g, b) => putRgba(out, j, r, g, b, sampleMax(out)));
 
 		if (image.planes.RGBA)
 			return convertInterleaved(options.plane, image.planes.RGBA, bpp, options, putRgb);
@@ -271,11 +316,13 @@ export async function getPixels(image: Image, options: Options, unpalette?: (col
 		let		result: Result;
 
 		if (image.planes['I'] && unpalette) {
-			const out = new Uint8Array(numpixels * bpp);
+			// a palette's colours are bytes, scaled into whatever array was asked for
+			const array = options.array ?? Uint8Array, max = sampleMax(array);
+			const out = new array(numpixels * bpp);
 			const planeI = await image.planes['I'].getPixels!(options);
 			for (let i = 0, j = 0; i < numpixels; i++, j += bpp) {
 				const color = unpalette(planeI[i]);
-				putRgb(out, j, color[0], color[1], color[2]);
+				putRgb(out, j, color[0] * max / 255, color[1] * max / 255, color[2] * max / 255);
 			}
 			result = {plane: options.plane, width: image.width, height: image.height, pixels: out};
 
@@ -302,6 +349,16 @@ export async function getPixels(image: Image, options: Options, unpalette?: (col
 			fillChannel(result, bpp, await image.planes.A?.getPixels?.(options) ?? 255, 3);
 
 		return result;
+	}
+
+	// a Y of an image with none is its luma, weighted from its colour at whatever depth that comes at
+	if (options.plane === 'Y') {
+		const rgb = await getPixels(image, {...options, plane: 'RGB'}, unpalette);
+		const [kr, kg, kb] = LUMA[options.luma ?? 'rec601'];
+		const src = rgb.pixels, out = samplesLike(src, rgb.width * rgb.height), max = sampleMax(out);
+		for (let i = 0, j = 0; i < out.length; i++, j += 3)
+			out[i] = toSample(kr * src[j] + kg * src[j + 1] + kb * src[j + 2], max);
+		return {plane: 'Y', width: rgb.width, height: rgb.height, pixels: out};
 	}
 
 	const planes = getPlanes(image, [...options.plane.matchAll(/[A-Z][a-z]*/g)].map(c => c[0] as PlaneName));

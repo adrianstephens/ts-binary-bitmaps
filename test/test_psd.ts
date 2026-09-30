@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import {PSD} from './psd';
+import {PSD} from '../dist/psd';
 
 function writeUint16(out: Uint8Array, offset: number, value: number) {
 	out[offset] = (value >> 8) & 0xFF;

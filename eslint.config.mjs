@@ -13,7 +13,7 @@ export default tslint.config(
 	...(customPlugin ? [customPlugin.config] : []),
 	{
 		rules: {
-						"semi": ["error", "always"], // Add this line to enforce semicolon use
+			"semi": ["error", "always"], // Add this line to enforce semicolon use
 			"no-empty": "off",
 			//"@typescript-eslint/no-misleading-character-class": "off",
 			//"@typescript-eslint/no-this-alias": "off",
@@ -39,5 +39,15 @@ export default tslint.config(
 				tsconfigRootDir: dirname(fileURLToPath(import.meta.url))
 			}
 		}
+	},
+	{
+		files: ["test/*.ts"],
+		languageOptions: {
+			parserOptions: {
+				project: './test/tsconfig.json',
+				tsconfigRootDir: dirname(fileURLToPath(import.meta.url))
+			}
+		}
 	}
+
 );

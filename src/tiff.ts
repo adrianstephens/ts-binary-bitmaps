@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, Result, PlaneName, to255, clamp8, greyToRgb, putRgb, labToRgb, cmykToRgb, convertInterleaved, convertPlanes, fillChannel} from './common';
+import {Image, Options, Result, PlaneName, to255, clamp8, greyToRgb, putRgb, labToRgb, cmykToRgb, convertInterleaved, convertPlanes, fillChannel, type Samples} from './common';
 import { JPEG } from './jpeg';
 
 const u8 = bin.UINT8;
@@ -334,7 +334,7 @@ function makeYCbCrToRgb(coeffs = [0.299, 0.587, 0.114], refBW = [0, 255, 128, 25
 	const cr2g = Kr / Kg * cr2r;
 	const cb2g = Kb / Kg * cb2b;
 
-	return (pixels: Uint8Array, i: number, Y: number, Cb: number, Cr: number) => {
+	return (pixels: Samples, i: number, Y: number, Cb: number, Cr: number) => {
 		const y  = (Y  - refBlackY)  * scaleY;
 		const cb = (Cb - refBlackCb) * scaleCb - 128;
 		const cr = (Cr - refBlackCr) * scaleCr - 128;
@@ -372,7 +372,7 @@ export class TIFF extends Image {
 		const numPixels			= width * height;
 		const photometric		= tags.PhotometricInterpretation;
 
-		let toRgb: ((pixels: Uint8Array, i: number, ...args: number[]) => void) | undefined;
+		let toRgb: ((pixels: Samples, i: number, ...args: number[]) => void) | undefined;
 		let planeName: PlaneName = 'Y';
 
 		switch (photometric) {

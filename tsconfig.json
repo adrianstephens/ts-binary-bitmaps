@@ -1,7 +1,7 @@
 {
 	"compilerOptions": {
 		"composite": true,
-		"target": "ES2022",
+		"target": "esnext",
 		"module": "commonjs",
 		"strict": true,
 		"declaration": true,
@@ -15,7 +15,7 @@
 		"types": ["node"],
 		"plugins": [
 			{
-				"transform": "./scripts/transform.ts",
+				"transform": "./node_modules/@isopodlabs/binary/scripts/transform.ts",
 				"afterDeclarations": true
 			}
 		]

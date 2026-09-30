@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, PlaneName, PlaneType, Result, Type, putRgb, putRgba, ycbcrToRgb, to255, mipSize} from './common';
+import {Image, Options, PlaneName, PlaneType, Result, Type, putRgb, putRgba, ycbcrToRgb, to255, mipSize, toArray} from './common';
 
 const u32 = bin.UINT32_LE;
 
@@ -589,6 +589,10 @@ export class DDS extends Image {
 	}
 
 	async getPixels(options: Options): Promise<Result> {
+		return toArray(await this.decode(options), options.array);
+	}
+
+	private async decode(options: Options): Promise<Result> {
 		const mip		= options.mip ?? 0;
 		const width		= mipSize(this.width, mip);
 		const depth		= this.type === '3d' ? mipSize(this.depth, mip) : this.depth;
@@ -727,7 +731,7 @@ export class DDS extends Image {
 						const length	= flags.PITCH ? h * d : d;
 						const size		= flags.PITCH ? w * bpp : w * h * bpp;
 						mips[0] = arrayType.from(bin.typedArray.concatenate(Array.from({ length }, (_, y) => 
-							new Uint8Array(data.buffer, data.byteOffset + y * pitch, size)
+							new Uint8Array(body.buffer, offset + y * pitch, size)
 						)));
 						offset += length * pitch;
 					} else {
@@ -744,7 +748,7 @@ export class DDS extends Image {
 
 						if (i === 0 && flags.PITCH && pitch != w * bpp) {
 							mips[0] = arrayType.from(bin.typedArray.concatenate(Array.from({ length: h }, (_, y) =>
-								new Uint8Array(data.buffer, data.byteOffset + y * pitch, w * bpp)
+								new Uint8Array(body.buffer, offset + y * pitch, w * bpp)
 							)));
 							offset += h * pitch;
 						} else {
