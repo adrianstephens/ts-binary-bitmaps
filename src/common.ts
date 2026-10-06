@@ -248,7 +248,7 @@ export async function fillChannel(result: Result, bpp: number, alpha: bin.typedA
 		for (let j = chan; j < result.pixels.length; j += bpp)
 			result.pixels[j] = max;
 	} else {
-		for (let i = 0, j = chan; j < alpha.length; i++, j += bpp)
+		for (let i = 0, j = chan; i < alpha.length; i++, j += bpp)
 			result.pixels[j] = alpha[i];
 	}
 }
