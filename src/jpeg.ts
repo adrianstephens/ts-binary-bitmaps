@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, PlaneName, clamp8} from './common';
+import {Image, PlaneName, clamp8, saveable} from './common';
 
 const u8 = bin.UINT8;
 const u16be = bin.UINT16_BE;
@@ -372,6 +372,166 @@ const JPEGSegment = {
 
 export type JPEGSegment = bin.ReadType<typeof JPEGSegment>;
 
+//-----------------------------------------------------------------------------
+// encoding
+//-----------------------------------------------------------------------------
+
+// Annex K's example tables, in natural order, which a quality scales
+const LUMINANCE_Q = [
+	16, 11, 10, 16, 24, 40, 51, 61,		12, 12, 14, 19, 26, 58, 60, 55,		14, 13, 16, 24, 40, 57, 69, 56,		14, 17, 22, 29, 51, 87, 80, 62,
+	18, 22, 37, 56, 68, 109, 103, 77,	24, 35, 55, 64, 81, 104, 113, 92,	49, 64, 78, 87, 103, 121, 120, 101,	72, 92, 95, 98, 112, 100, 103, 99,
+];
+const CHROMINANCE_Q = [
+	17, 18, 24, 47, 99, 99, 99, 99,		18, 21, 26, 66, 99, 99, 99, 99,		24, 26, 56, 99, 99, 99, 99, 99,		47, 66, 99, 99, 99, 99, 99, 99,
+	...Array(32).fill(99),
+];
+
+// a table scaled for `quality` (1 to 100) as libjpeg scales it, in the zigzag order DQT stores
+function quantTable(base: number[], quality: number) {
+	const scale = quality < 50 ? 5000 / quality : 200 - quality * 2;
+	return Uint8Array.from(zigzag, i => Math.min(255, Math.max(1, Math.floor((base[i] * scale + 50) / 100))));
+}
+
+// The forward DCT of a block of level-shifted samples, the inverse of idctBlock: coefficients in natural order
+function fdctBlock(samples: Float64Array, out: Float64Array) {
+	const tmp = new Float64Array(64);
+	for (let y = 0; y < 8; y++) {
+		for (let u = 0; u < 8; u++) {
+			let sum = 0;
+			for (let x = 0; x < 8; x++)
+				sum += samples[(y << 3) + x] * cosTable[(u << 3) + x];
+			tmp[(y << 3) + u] = sum * 0.5 * (u ? 1 : Math.SQRT1_2);
+		}
+	}
+	for (let u = 0; u < 8; u++) {
+		for (let v = 0; v < 8; v++) {
+			let sum = 0;
+			for (let y = 0; y < 8; y++)
+				sum += tmp[(y << 3) + u] * cosTable[(v << 3) + y];
+			out[(v << 3) + u] = sum * 0.5 * (v ? 1 : Math.SQRT1_2);
+		}
+	}
+}
+
+interface EncodeComponent {
+	samples:	Float64Array;
+	width:		number;
+	height:		number;
+	h:			number;
+	v:			number;
+	q:			Uint8Array;
+}
+
+// Each component's quantised blocks, coefficients in zigzag order, in the order a scan codes them: an MCU at a time, a
+// component's h x v blocks in each; samples past an edge repeat it
+function quantisedBlocks(components: EncodeComponent[], mcusX: number, mcusY: number) {
+	const blocks: {component: number, coef: Int16Array}[] = [];
+	const samples	= new Float64Array(64);
+	const dct		= new Float64Array(64);
+	for (let my = 0; my < mcusY; my++) {
+		for (let mx = 0; mx < mcusX; mx++) {
+			components.forEach(({samples: plane, width, height, h, v, q}, component) => {
+				for (let by = 0; by < v; by++) {
+					for (let bx = 0; bx < h; bx++) {
+						const x0 = (mx * h + bx) * 8, y0 = (my * v + by) * 8;
+						for (let i = 0; i < 64; i++)
+							samples[i] = plane[Math.min(y0 + (i >> 3), height - 1) * width + Math.min(x0 + (i & 7), width - 1)] - 128;
+						fdctBlock(samples, dct);
+						blocks.push({component, coef: Int16Array.from(zigzag, (n, k) => Math.round(dct[n] / q[k]))});
+					}
+				}
+			});
+		}
+	}
+	return blocks;
+}
+
+const magnitude	= (v: number) => v ? 32 - Math.clz32(Math.abs(v)) : 0;
+const extraBits	= (v: number) => v < 0 ? v + (1 << magnitude(v)) - 1 : v;
+
+// Walks the symbols a scan codes `blocks` as, giving each with its table (DC then AC, luminance then chrominance) and
+// the extra bits that follow it
+function codeBlocks(blocks: {component: number, coef: Int16Array}[], emit: (table: number, symbol: number, size: number, bits: number) => void) {
+	const pred = [0, 0, 0];
+	for (const {component, coef} of blocks) {
+		const dc	= component ? 2 : 0;
+		const diff	= coef[0] - pred[component];
+		pred[component] = coef[0];
+		emit(dc, magnitude(diff), magnitude(diff), extraBits(diff));
+		let run = 0;
+		for (let k = 1; k < 64; k++) {
+			if (coef[k]) {
+				for (; run > 15; run -= 16)
+					emit(dc + 1, 0xF0, 0, 0);
+				emit(dc + 1, run << 4 | magnitude(coef[k]), magnitude(coef[k]), extraBits(coef[k]));
+				run = 0;
+			} else {
+				run++;
+			}
+		}
+		if (run)
+			emit(dc + 1, 0, 0, 0);
+	}
+}
+
+// The Huffman table for symbols with these frequencies, as Annex K.2 builds it: Huffman's code lengths with one more
+// symbol reserved so no code is all ones, lengths over 16 folded back, then the reserved one dropped
+function huffmanTable(freq: number[]) {
+	const f		= [...freq, 1];
+	const size	= Array<number>(257).fill(0);
+	const next	= Array<number>(257).fill(-1);
+	for (;;) {
+		let c1 = -1, c2 = -1;
+		for (let i = 0; i < 257; i++) {
+			if (f[i] && (c1 < 0 || f[i] <= f[c1]))
+				c1 = i;
+		}
+		for (let i = 0; i < 257; i++) {
+			if (f[i] && i !== c1 && (c2 < 0 || f[i] <= f[c2]))
+				c2 = i;
+		}
+		if (c2 < 0)
+			break;
+		f[c1] += f[c2];
+		f[c2] = 0;
+		for (size[c1]++; next[c1] >= 0; size[c1]++)
+			c1 = next[c1];
+		next[c1] = c2;
+		for (size[c2]++; next[c2] >= 0; size[c2]++)
+			c2 = next[c2];
+	}
+
+	const counts = Array<number>(33).fill(0);
+	size.forEach(n => n && counts[n]++);
+	for (let i = 32; i > 16; i--) {
+		while (counts[i]) {
+			let j = i - 2;
+			while (!counts[j])
+				j--;
+			counts[i] -= 2;
+			counts[i - 1]++;
+			counts[j + 1] += 2;
+			counts[j]--;
+		}
+	}
+	let longest = 16;
+	while (!counts[longest])
+		longest--;
+	counts[longest]--;
+
+	const values	= Array.from({length: 32}, (_, n) => size.flatMap((s, sym) => s === n + 1 && sym < 256 ? [sym] : [])).flat();
+	const codes		= new Map<number, {code: number, length: number}>();
+	for (let length = 1, code = 0, k = 0; length <= 16; length++, code <<= 1) {
+		for (let i = 0; i < counts[length]; i++)
+			codes.set(values[k++], {code: code++, length});
+	}
+	return {counts: counts.slice(1, 17), values, codes};
+}
+
+// a marker segment's bytes: its length counts itself
+const segment = (marker: number, body: ArrayLike<number>) => [0xFF, marker, (body.length + 2) >> 8, (body.length + 2) & 255, ...Array.from(body)];
+const be16 = (v: number) => [v >> 8, v & 255];
+
 export class JPEG extends Image {
 
 	constructor(public sof: bin.ReadType<typeof SOF>) {
@@ -415,5 +575,71 @@ export class JPEG extends Image {
 			throw new Error('JPEG missing SOF0');
 
 		return new JPEG(sof);
+	}
+
+	// A baseline JPEG of the image's grey or colour (alpha is dropped) at `quality` (1 to 100), with Huffman tables made
+	// for the image: colour as YCbCr, its chroma halved both ways when `subsample`
+	static async save(image: Image, {quality = 90, subsample = true} = {}): Promise<Uint8Array> {
+		const {plane, width, height, pixels} = await saveable(image, ['Y', 'RGB']);
+		const n		= width * height;
+		const lum	= quantTable(LUMINANCE_Q, quality);
+		const chrom	= quantTable(CHROMINANCE_Q, quality);
+		const chroma	= (k: number): EncodeComponent => {
+			if (!subsample)
+				return {width, height, h: 1, v: 1, q: chrom, samples: Float64Array.from({length: n}, (_, i) => planeOf(k, i))};
+			const w = Math.ceil(width / 2), h = Math.ceil(height / 2), at = (x: number, y: number) => Math.min(y, height - 1) * width + Math.min(x, width - 1);
+			return {width: w, height: h, h: 1, v: 1, q: chrom, samples: Float64Array.from({length: w * h}, (_, i) => {
+				const x = (i % w) * 2, y = Math.floor(i / w) * 2;
+				return (planeOf(k, at(x, y)) + planeOf(k, at(x + 1, y)) + planeOf(k, at(x, y + 1)) + planeOf(k, at(x + 1, y + 1))) / 4;
+			})};
+		};
+		// JPEG's YCbCr (JFIF), from 0 to 255
+		const planeOf = (k: number, i: number) => {
+			const r = pixels[i * 3], g = pixels[i * 3 + 1], b = pixels[i * 3 + 2];
+			return k === 0 ? 0.299 * r + 0.587 * g + 0.114 * b
+				: k === 1 ? -0.168736 * r - 0.331264 * g + 0.5 * b + 128
+				: 0.5 * r - 0.418688 * g - 0.081312 * b + 128;
+		};
+		const components: EncodeComponent[] = plane === 'Y'
+			? [{width, height, h: 1, v: 1, q: lum, samples: Float64Array.from(pixels)}]
+			: [{width, height, h: subsample ? 2 : 1, v: subsample ? 2 : 1, q: lum, samples: Float64Array.from({length: n}, (_, i) => planeOf(0, i))}, chroma(1), chroma(2)];
+
+		const mcu		= components[0].h * 8;
+		const blocks	= quantisedBlocks(components, Math.ceil(width / mcu), Math.ceil(height / mcu));
+		const freq		= Array.from({length: components.length > 1 ? 4 : 2}, () => Array<number>(256).fill(0));
+		codeBlocks(blocks, (table, symbol) => freq[table][symbol]++);
+		const tables	= freq.map(huffmanTable);
+
+		const data: number[] = [];
+		let acc = 0, accBits = 0;
+		const put = (bits: number, size: number) => {
+			acc = (acc << size) | bits;
+			for (accBits += size; accBits >= 8; accBits -= 8) {
+				const byte = (acc >>> (accBits - 8)) & 255;
+				data.push(byte);
+				if (byte === 0xFF)
+					data.push(0);
+			}
+			acc &= (1 << accBits) - 1;
+		};
+		codeBlocks(blocks, (table, symbol, size, bits) => {
+			const {code, length} = tables[table].codes.get(symbol)!;
+			put(code, length);
+			put(bits, size);
+		});
+		if (accBits)
+			put((1 << (8 - accBits)) - 1, 8 - accBits);
+
+		const ids = components.map((_, i) => i + 1);
+		return Uint8Array.from([
+			0xFF, JPEGMarker.SOI,
+			...segment(JPEGMarker.APP0, [0x4A, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]),	// JFIF 1.1, no density units
+			...segment(JPEGMarker.DQT, [0, ...lum, ...components.length > 1 ? [1, ...chrom] : []]),
+			...segment(JPEGMarker.SOF0, [8, ...be16(height), ...be16(width), components.length, ...components.flatMap(({h, v}, i) => [ids[i], h << 4 | v, i ? 1 : 0])]),
+			...segment(JPEGMarker.DHT, tables.flatMap(({counts, values}, t) => [(t & 1) << 4 | t >> 1, ...counts, ...values])),
+			...segment(JPEGMarker.SOS, [components.length, ...ids.flatMap((id, i) => [id, i ? 0x11 : 0]), 0, 63, 0]),
+			...data,
+			0xFF, JPEGMarker.EOI,
+		]);
 	}
 };

@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import {Image, PlaneName, GIF, PNG, PSD, TGA, TIFF} from '../dist/index';
+import {Image, PlaneName, GIF, JPEG, PNG, PSD, TGA, TIFF} from '../dist/index';
 
 const W = 37, H = 23;
 
@@ -25,6 +25,7 @@ export const images = {
 	rgba:		image('RGBA', 4, (x, y, c) => c === 3 ? (y * 11) & 255 : noise(x, y, c)),
 	deep:		image('RGB', 3, (x, y, c) => noise(x, y, c) * 251 + c, Uint16Array),
 	gradient:	image('RGB', 3, (x, y, c) => [x * 7, y * 11, (x * y) & 255][c]),
+	smooth:		image('RGB', 3, (x, y, c) => [x * 6, y * 10, (x + y) * 4][c]),
 };
 
 // an image of several layers, as a multi-page or animated file loads
@@ -64,6 +65,12 @@ async function quantised(a: Image, b: Image) {
 	return {worst, mean: total / (opaque * 3)};
 }
 
+// the largest difference between a's and b's RGB
+async function worstRGB(a: Image, b: Image) {
+	const [pa, pb] = await Promise.all([a.getPixels({plane: 'RGB', array: Uint8Array}), b.getPixels({plane: 'RGB'})]);
+	return pa.pixels.reduce((worst, v, i) => Math.max(worst, Math.abs(v - pb.pixels[i])), 0);
+}
+
 interface Format {
 	save(image: Image): Promise<Uint8Array>;
 	load(data: Uint8Array): Image | Promise<Image>;
@@ -90,10 +97,12 @@ const lossless: [string, Format, Uint8ArrayConstructor | Uint16ArrayConstructor]
 		await same(layered.layers[layer], tiff.getLayer(layer)!, 'RGBA', Uint8Array);
 	console.log(`ok   tiff pages`);
 
-	// GIF keeps up to 256 colours exactly; the gradient has about 850, which the median cut must stay near
+	// GIF keeps up to 256 colours exactly; with more, the median cut must stay near them
 	for (const [name, img] of Object.entries(images)) {
+		const {pixels} = await img.getPixels({plane: 'RGB', array: Uint8Array});
+		const colours = new Set(Array.from({length: pixels.length / 3}, (_, i) => pixels[i * 3] << 16 | pixels[i * 3 + 1] << 8 | pixels[i * 3 + 2])).size;
 		const {worst, mean} = await quantised(img, GIF.load(await GIF.save(img)));
-		assert.ok(name === 'gradient' ? worst <= 32 && mean <= 8 : worst === 0, `${name}: worst ${worst}, mean ${mean}`);
+		assert.ok(colours > 256 ? worst <= 32 && mean <= 8 : worst === 0, `${name}: ${colours} colours, worst ${worst}, mean ${mean}`);
 		console.log(`ok   gif ${name}`);
 	}
 
@@ -101,6 +110,17 @@ const lossless: [string, Format, Uint8ArrayConstructor | Uint16ArrayConstructor]
 	for (let layer = 0; layer < layered.depth!; layer++)
 		await same(layered.layers[layer], gif.getLayer(layer)!, 'RGBA', Uint8Array);
 	console.log(`ok   gif frames`);
+
+	// JPEG at its best (quality 100, chroma not subsampled) comes within rounding of every image; at its default
+	// (quality 90, chroma halved) close to one whose colour changes smoothly
+	for (const [name, img] of Object.entries(images)) {
+		const worst = await worstRGB(img, JPEG.load(await JPEG.save(img, {quality: 100, subsample: false})));
+		assert.ok(worst <= 4, `${name}: worst ${worst}`);
+		console.log(`ok   jpeg ${name}`);
+	}
+	const worst = await worstRGB(images.smooth, JPEG.load(await JPEG.save(images.smooth)));
+	assert.ok(worst <= 12, `smooth at the default: worst ${worst}`);
+	console.log(`ok   jpeg default`);
 })().catch(error => {
 	console.error(`FAIL ${error.stack}`);
 	process.exitCode = 1;
