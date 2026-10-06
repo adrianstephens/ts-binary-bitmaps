@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, PlaneName, Samples, SamplesConstructor, sampleMax} from './common';
+import {Image, Options, PlaneName, Samples, SamplesConstructor, sampleMax, saveable} from './common';
 
 const u8 = bin.UINT8;
 const u16be = bin.UINT16_BE;
@@ -61,6 +61,7 @@ const PNGChunk = {
 		},
 		PLTE: { palette: bin.RemainingBuffer(Uint8Array) },		// three bytes an entry: r, g, b
 		IDAT: { data:	bin.Remainder },
+		IEND: {},
 		tEXt: { text:	bin.RemainingString() },
 		gAMA: { gamma:	bin.as(u32be, v => v / 100000) },
 		tIME: { year: u16be, month: u8, day: u8, hour: u8, minute: u8, second: u8 },
@@ -131,6 +132,21 @@ const PNGChunk = {
 
 export type PNGChunk = bin.ReadType<typeof PNGChunk>;
 
+const CRC32 = bin.crc(0xedb88320, 0xffffffff, 0xffffffff);
+
+// A chunk's bytes, with the length and CRC of what it holds
+function chunkBytes(chunk: {type: string, [field: string]: unknown}): Uint8Array {
+	const s = new bin.growingStream();
+	bin.write(s, PNGChunk, {...chunk, length: 0, crc: 0});
+	const out	= s.terminate();
+	const view	= new DataView(out.buffer, out.byteOffset, out.byteLength);
+	view.setUint32(0, out.length - 12);
+	view.setUint32(out.length - 4, CRC32.buffer(out.subarray(4, -4)));
+	return out;
+}
+
+const SIGNATURE = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a);
+
 const PNGSpec = {
 	sig:	bin.Expect(bin.String(8, 'latin1'), "\x89PNG\r\n\x1A\n"),
 	chunks: bin.RemainingArray(PNGChunk),
@@ -188,29 +204,56 @@ function unpackSamples(packed: Uint8Array, width: number, height: number, channe
 	return out;
 }
 
+// What `filter` predicts byte x of a row from: the byte `bpp` to its left in `cur`, the one above it in `prev`, and the one
+// above that
+function predict(filter: number, cur: Uint8Array, prev: Uint8Array | undefined, x: number, bpp: number) {
+	const a = x >= bpp ? cur[x - bpp] : 0, b = prev ? prev[x] : 0, c = prev && x >= bpp ? prev[x - bpp] : 0;
+	return filter === PNGFilter.Sub ? a
+		: filter === PNGFilter.Up ? b
+		: filter === PNGFilter.Average ? (a + b) >> 1
+		: filter === PNGFilter.Paeth ? paethPredictor(a, b, c)
+		: 0;
+}
+
 // Undoes the filters on `height` rows of `stride` bytes starting at raw[at], each row led by its filter type byte.
 function unfilter(raw: Uint8Array, at: number, height: number, stride: number, bpp: number): Uint8Array {
 	const pixels = new Uint8Array(stride * height);
 	for (let y = 0, src = at, dst = 0; y < height; y++, dst += stride) {
 		const filter = raw[src++];
-		const row	= raw.subarray(src, src += stride);
-		const prev	= y > 0 ? pixels.subarray(dst - stride, dst) : null;
-		const cur	= pixels.subarray(dst, dst + stride);
-
-		const filters: Record<number, (x: number)=>number> =  {
-			[PNGFilter.None]:		x => row[x],
-			[PNGFilter.Sub]:		x => (row[x] + (x >= bpp ? cur[x - bpp] : 0)) & 0xFF,
-			[PNGFilter.Up]:			x => (row[x] + (prev ? prev[x] : 0)) & 0xFF,
-			[PNGFilter.Average]:	x => (row[x] + (((x >= bpp ? cur[x - bpp] : 0) + (prev ? prev[x] : 0)) >> 1)) & 0xFF,
-			[PNGFilter.Paeth]:		x => (row[x] + paethPredictor(x >= bpp ? cur[x - bpp] : 0, prev ? prev[x] : 0, prev && x >= bpp ? prev[x - bpp] : 0)) & 0xFF
-		};
-		const f = filters[filter];
-		if (!f)
+		if (filter > PNGFilter.Paeth)
 			throw new Error(`PNG row ${y} has an unknown filter ${filter}`);
+		const row	= raw.subarray(src, src += stride);
+		const prev	= y > 0 ? pixels.subarray(dst - stride, dst) : undefined;
+		const cur	= pixels.subarray(dst, dst + stride);
 		for (let x = 0; x < stride; x++)
-			cur[x]	= f(x);
+			cur[x] = row[x] + predict(filter, cur, prev, x, bpp);
 	}
 	return pixels;
+}
+
+// The rows of `pixels`, each led by the filter that leaves it smallest by the usual measure: the least sum of its bytes
+// taken as signed
+function filter(pixels: Uint8Array, height: number, stride: number, bpp: number): Uint8Array {
+	const out	= new Uint8Array((stride + 1) * height);
+	const trial	= new Uint8Array(stride);
+	for (let y = 0; y < height; y++) {
+		const cur	= pixels.subarray(y * stride, (y + 1) * stride);
+		const prev	= y > 0 ? pixels.subarray((y - 1) * stride, y * stride) : undefined;
+		let best	= Infinity;
+		for (let f = PNGFilter.None; f <= PNGFilter.Paeth; f++) {
+			let cost = 0;
+			for (let x = 0; x < stride; x++) {
+				trial[x] = cur[x] - predict(f, cur, prev, x, bpp);
+				cost += trial[x] < 128 ? trial[x] : 256 - trial[x];
+			}
+			if (cost < best) {
+				best = cost;
+				out[y * (stride + 1)] = f;
+				out.set(trial, y * (stride + 1) + 1);
+			}
+		}
+	}
+	return out;
 }
 
 // Adam7's seven passes, each a sub-image of every dx-th pixel from x0 in every dy-th row from y0
@@ -288,7 +331,7 @@ export class PNG extends Image {
 
 	// whether data starts with a PNG's signature
 	static check(data: Uint8Array): boolean {
-		return data.length >= 8 && [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a].every((b, i) => data[i] === b);
+		return data.length >= 8 && SIGNATURE.every((b, i) => data[i] === b);
 	}
 
 	static async load(data: Uint8Array): Promise<PNG> {
@@ -311,5 +354,21 @@ export class PNG extends Image {
 		const plte = png.chunks.find(c => c.type === 'PLTE')?.palette;
 		const trns = png.chunks.find(c => c.type === 'tRNS');
 		return new PNG(ihdr, pixels, plte && paletteOf(plte, ihdr.colorType === 3 ? trns?.data : undefined));
+	}
+
+	// A PNG of the image as it is: its palette indices, grey or colour, with alpha if it has any, and 16 bits a sample
+	// where it has more than 8
+	static async save(image: Image): Promise<Uint8Array> {
+		const {plane, width, height, pixels, palette} = await saveable(image, ['I', 'Y', 'YA', 'RGB', 'RGBA'], {deep: true});
+		const colorType	= PNGPlanes.indexOf(plane);
+		const bpp		= channelCount[colorType] * pixels.BYTES_PER_ELEMENT;
+		const bytes		= pixels instanceof Uint16Array ? new Uint8Array(pixels.length * 2).map((_, i) => i & 1 ? pixels[i >> 1] & 255 : pixels[i >> 1] >> 8) : pixels;
+		return bin.typedArray.concatenate([
+			SIGNATURE,
+			chunkBytes({type: 'IHDR', width, height, bitDepth: pixels.BYTES_PER_ELEMENT * 8, colorType, compression: PNGCompression.zlib, filter: 0, interlace: PNGInterlace.NoInterlace}),
+			...palette ? [chunkBytes({type: 'PLTE', palette: Uint8Array.from(palette.flat())})] : [],
+			chunkBytes({type: 'IDAT', data: await bin.compress('deflate')(filter(bytes, height, width * bpp, bpp))}),
+			chunkBytes({type: 'IEND'}),
+		]);
 	}
 };

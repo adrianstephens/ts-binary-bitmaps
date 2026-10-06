@@ -25,6 +25,10 @@ configureDecompression('gzip', buffer => new Promise((resolve, reject) => {
 	zlib.gunzip(buffer, (err, result) => err ? reject(err) : resolve(result));
 }));
 
+configureCompression('deflate', buffer => new Promise((resolve, reject) => {
+	zlib.deflate(buffer, (err, result) => err ? reject(err) : resolve(result));
+}));
+
 configureCompression('deflate-raw', buffer => new Promise((resolve, reject) => {
 	zlib.deflateRaw(buffer, (err, result) => err ? reject(err) : resolve(result));
 }));

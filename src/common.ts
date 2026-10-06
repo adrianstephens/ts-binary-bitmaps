@@ -370,3 +370,47 @@ export async function getPixels(image: Image, options: Options, unpalette?: (col
 
 	throw new Error(`Image does not support requested plane format: ${options.plane}`);
 }
+
+//-----------------------------------------------------------------------------
+// saving
+//-----------------------------------------------------------------------------
+
+export type SavePlane = 'I' | 'Y' | 'YA' | 'RGB' | 'RGBA';
+
+// An image as a format stores it: palette indices with their palette, or interleaved grey or colour samples
+export interface Saveable {
+	plane:		SavePlane;
+	width:		number;
+	height:		number;
+	pixels:		Uint8Array | Uint16Array;
+	palette?:	[number, number, number][];
+}
+
+// what to store an image as when a format can't store it as it is: an earlier choice loses less
+const FALLBACK: Record<SavePlane, SavePlane[]> = {
+	I:		['RGB', 'RGBA'],
+	Y:		['RGB', 'RGBA'],
+	YA:		['RGBA', 'Y', 'RGB'],
+	RGB:	['RGBA'],
+	RGBA:	['RGB'],
+};
+
+// `layer` of an image as the first of `planes` that holds it as it is (indices with its palette, grey, colour, either with
+// alpha), else as the nearest a format can store; 16-bit samples when `deep` and the image has more than 8 bits of them
+export async function saveable(image: Image, planes: SavePlane[], {layer = 0, deep = false} = {}): Promise<Saveable> {
+	const source	= image.depth && image.getLayer(layer) || image;
+	const options	= source === image && image.depth ? {layer} : {};
+	const names		= Object.keys(source.planes);
+	const alpha		= names.some(n => n.endsWith('A'));
+	const own: SavePlane = source.planes.I && source.unpalette && !alpha ? 'I'
+		: names.every(n => n === 'Y' || n === 'A' || n === 'YA') ? (alpha ? 'YA' : 'Y')
+		: alpha ? 'RGBA' : 'RGB';
+	const plane		= [own, ...FALLBACK[own]].find(p => planes.includes(p))!;
+	const {width, height, pixels} = await source.getPixels({...options, plane, array: deep ? Uint16Array : Uint8Array});
+
+	if (plane === 'I')
+		return {plane, width, height, pixels: Uint8Array.from(pixels), palette: Array.from({length: pixels.reduce((a, b) => Math.max(a, b), 0) + 1}, (_, i) => source.unpalette!(i))};
+
+	const max = sampleMax(pixels);
+	return {plane, width, height, pixels: pixels instanceof Uint16Array && pixels.some(v => v % 257) ? pixels : Uint8Array.from(pixels, v => Math.round(v * 255 / max))};
+}
