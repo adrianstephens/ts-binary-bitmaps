@@ -603,12 +603,13 @@ export class DDS extends Image {
 		let src			= this.mips[mip];
 
 		if (typeof options.layer == 'number') {
-			const layer = options.layer ?? 0;
+			const layer = options.layer;
 			if (layer >= depth)
 				throw new Error(`Requested layer ${layer} exceeds image depth ${depth}`);
-			const layerSize = this.width * this.height * 4;
+			// a layer of this mip, in elements: pixels, or 4x4 blocks for a block-compressed format
+			height = mipSize(this.height, mip);
+			const layerSize = 'block' in src[0] ? ((width + 3) >> 2) * ((height + 3) >> 2) : width * height;
 			src = src.subarray(layer * layerSize, (layer + 1) * layerSize);
-			height = this.height;
 		}
 
 		const numpixels = width * height;
