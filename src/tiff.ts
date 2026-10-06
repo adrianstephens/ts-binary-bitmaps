@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, Result, PlaneName, to255, clamp8, greyToRgb, putRgb, labToRgb, cmykToRgb, convertInterleaved, convertPlanes, fillChannel, type Samples} from './common';
+import {Image, Options, Result, PlaneName, to255, clamp8, greyToRgb, putRgb, labToRgb, cmykToRgb, convertInterleaved, convertPlanes, fillChannel, getPixels, type Samples} from './common';
 import { JPEG } from './jpeg';
 
 const u8 = bin.UINT8;
@@ -441,7 +441,7 @@ export class TIFF extends Image {
 		if ((options.plane === 'RGBA' || options.plane === 'RGB') && this.toRgb) {
 			const result = await this.toRgb(options);
 			if (options.plane === 'RGBA')
-				fillChannel(result, 4, await this.planes.A?.getPixels?.(options) ?? 255, 3);
+				fillChannel(result, 4, Object.keys(this.planes).some(n => n.endsWith('A')) ? (await getPixels(this, {...options, plane: 'A'})).pixels : 255, 3);
 			return result;
 		}
 		return super.getPixels(options);
