@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, Result, PlaneName, to255, clamp8, greyToRgb, putRgb, labToRgb, cmykToRgb, convertInterleaved, convertPlanes, fillChannel, getPixels, type Samples} from './common';
+import {Image, Options, Result, PlaneName, to255, clamp8, greyToRgb, putRgb, labToRgb, cmykToRgb, convertInterleaved, convertPlanes, fillChannel, getPixels, saveable, lzwEncode, type Samples} from './common';
 import { JPEG } from './jpeg';
 
 const u8 = bin.UINT8;
@@ -347,6 +347,62 @@ function makeYCbCrToRgb(coeffs = [0.299, 0.587, 0.114], refBW = [0, 255, 128, 25
 }
 
 //-----------------------------------------------------------------------------
+// writing
+//-----------------------------------------------------------------------------
+
+interface Field {
+	tag:	number;
+	type:	typeof TIFFFieldType.SHORT | typeof TIFFFieldType.LONG | typeof TIFFFieldType.RATIONAL;
+	values:	number[];
+}
+
+const fieldSize = {[TIFFFieldType.SHORT]: 2, [TIFFFieldType.LONG]: 4, [TIFFFieldType.RATIONAL]: 8};
+
+// a field's values, little-endian; a rational as the value over 1
+function fieldBytes({type, values}: Field): Uint8Array {
+	const out	= new Uint8Array(values.length * fieldSize[type]);
+	const view	= new DataView(out.buffer);
+	values.forEach((v, i) => {
+		if (type === TIFFFieldType.SHORT) {
+			view.setUint16(i * 2, v, true);
+		} else if (type === TIFFFieldType.LONG) {
+			view.setUint32(i * 4, v, true);
+		} else {
+			view.setUint32(i * 8, v, true);
+			view.setUint32(i * 8 + 4, 1, true);
+		}
+	});
+	return out;
+}
+
+// An IFD to sit at `at` (which is even), the values too big for its entries after it, each at an even offset
+function ifdBytes(fields: Field[], at: number): Uint8Array {
+	const values	= fields.map(fieldBytes);
+	const size		= 2 + fields.length * 12 + 4;
+	const out		= new Uint8Array(values.reduce((n, v) => v.length > 4 ? n + ((v.length + 1) & ~1) : n, size));
+	const view		= new DataView(out.buffer);
+	let extra		= size;
+	view.setUint16(0, fields.length, true);
+	fields.forEach(({tag, type, values: v}, i) => {
+		const entry = 2 + i * 12, bytes = values[i];
+		view.setUint16(entry, tag, true);
+		view.setUint16(entry + 2, type, true);
+		view.setUint32(entry + 4, v.length, true);
+		if (bytes.length <= 4) {
+			out.set(bytes, entry + 8);
+		} else {
+			view.setUint32(entry + 8, at + extra, true);
+			out.set(bytes, extra);
+			extra += (bytes.length + 1) & ~1;
+		}
+	});
+	return out;
+}
+
+// the bytes a strip holds, as the TIFF spec recommends
+const STRIP_BYTES = 8192;
+
+//-----------------------------------------------------------------------------
 // TIFF class
 //-----------------------------------------------------------------------------
 
@@ -462,6 +518,55 @@ export class TIFF extends Image {
 			return images[0];
 
 		return new TIFFMulti(images);
+	}
+
+	// A little-endian TIFF of the image as it is (its palette indices, grey or colour, with alpha if it has any), a page
+	// for each of its layers, its strips LZW coded
+	static async save(image: Image): Promise<Uint8Array> {
+		const parts: Uint8Array[]	= [];
+		const ifds: {at: number, bytes: Uint8Array, count: number}[] = [];
+		let at = 8;
+		for (let layer = 0; layer < (image.depth ?? 1); layer++) {
+			const {plane, width, height, pixels, palette} = await saveable(image, ['I', 'Y', 'YA', 'RGB', 'RGBA'], {layer});
+			const samples	= pixels.length / (width * height);
+			const rowBytes	= width * samples;
+			const rows		= Math.max(1, Math.floor(STRIP_BYTES / rowBytes));
+			const strips	= Array.from({length: Math.ceil(height / rows)}, (_, i) => lzwEncode(pixels.subarray(i * rows * rowBytes, (i + 1) * rows * rowBytes), 8, true));
+			const offsets	= strips.map(strip => (at += strip.length) - strip.length);
+			parts.push(...strips);
+			if (at & 1) {
+				parts.push(new Uint8Array(1));
+				at++;
+			}
+			// in increasing tag order, as an IFD must be
+			const fields: Field[] = [
+				{tag: TIFFTag.ImageWidth.tag,				type: TIFFFieldType.LONG,		values: [width]},
+				{tag: TIFFTag.ImageLength.tag,				type: TIFFFieldType.LONG,		values: [height]},
+				{tag: TIFFTag.BitsPerSample.tag,			type: TIFFFieldType.SHORT,		values: Array(samples).fill(8)},
+				{tag: TIFFTag.Compression.tag,				type: TIFFFieldType.SHORT,		values: [TIFFCompression.LZW]},
+				{tag: TIFFTag.PhotometricInterpretation.tag,type: TIFFFieldType.SHORT,		values: [plane === 'I' ? TIFFPhotometric.Palette : plane === 'RGB' || plane === 'RGBA' ? TIFFPhotometric.RGB : TIFFPhotometric.BlackIsZero]},
+				{tag: TIFFTag.StripOffsets.tag,				type: TIFFFieldType.LONG,		values: offsets},
+				{tag: TIFFTag.SamplesPerPixel.tag,			type: TIFFFieldType.SHORT,		values: [samples]},
+				{tag: TIFFTag.RowsPerStrip.tag,				type: TIFFFieldType.LONG,		values: [rows]},
+				{tag: TIFFTag.StripByteCounts.tag,			type: TIFFFieldType.LONG,		values: strips.map(strip => strip.length)},
+				{tag: TIFFTag.XResolution.tag,				type: TIFFFieldType.RATIONAL,	values: [72]},
+				{tag: TIFFTag.YResolution.tag,				type: TIFFFieldType.RATIONAL,	values: [72]},
+				{tag: TIFFTag.ResolutionUnit.tag,			type: TIFFFieldType.SHORT,		values: [TIFFResolutionUnit.Inch]},
+				...palette ? [{tag: TIFFTag.ColorMap.tag,	type: TIFFFieldType.SHORT,		values: [0, 1, 2].flatMap(k => Array.from({length: 256}, (_, i) => (palette[i]?.[k] ?? 0) * 257))}] : [],
+				...plane.endsWith('A') ? [{tag: TIFFTag.ExtraSamples.tag, type: TIFFFieldType.SHORT, values: [TIFFExtraSamples.UnassociatedAlpha]}] : [],
+			];
+			const bytes = ifdBytes(fields, at);
+			ifds.push({at, bytes, count: fields.length});
+			parts.push(bytes);
+			at += bytes.length;
+		}
+		// each IFD's last word is where the next one is
+		ifds.forEach(({bytes, count}, i) => new DataView(bytes.buffer).setUint32(2 + count * 12, ifds[i + 1]?.at ?? 0, true));
+
+		const header = new Uint8Array(8);
+		header.set([0x49, 0x49, 42, 0]);
+		new DataView(header.buffer).setUint32(4, ifds[0].at, true);
+		return bin.typedArray.concatenate([header, ...parts]);
 	}
 }
 

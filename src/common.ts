@@ -446,3 +446,58 @@ export function runLength(src: Uint8Array, size: number, width: number, repeat: 
 export function packBits(src: Uint8Array, width = src.length) {
 	return runLength(src, 1, width, n => 257 - n);
 }
+
+// LZW of `bits`-bit symbols with a clear code first and whenever the table fills, as GIF has it (codes packed from the
+// low bit) or as TIFF does (from the high bit, each code width starting one code early)
+export function lzwEncode(data: ArrayLike<number>, bits: number, tiff = false): Uint8Array {
+	const clear	= 1 << bits, eoi = clear + 1, early = tiff ? 1 : 0;
+	const table	= new Map<number, number>();
+	const out: number[] = [];
+	let size = bits + 1, next = eoi + 1, acc = 0, accBits = 0;
+
+	const emit = (code: number) => {
+		if (tiff) {
+			acc = (acc << size) | code;
+			for (accBits += size; accBits >= 8; accBits -= 8)
+				out.push((acc >>> (accBits - 8)) & 255);
+			acc &= (1 << accBits) - 1;
+		} else {
+			acc |= code << accBits;
+			for (accBits += size; accBits >= 8; accBits -= 8, acc >>>= 8)
+				out.push(acc & 255);
+		}
+	};
+	// a decoder widens its codes on the entry it would add next, so the encoder does too
+	const widen = () => {
+		if (next + early < 4096 && next + early >= 1 << size)
+			size++;
+	};
+
+	emit(clear);
+	let prefix = data[0];
+	for (let i = 1; i < data.length; i++) {
+		const key	= prefix << 8 | data[i];
+		const code	= table.get(key);
+		if (code !== undefined) {
+			prefix = code;
+		} else {
+			emit(prefix);
+			if (next + early === 4096) {
+				emit(clear);
+				table.clear();
+				size = bits + 1;
+				next = eoi + 1;
+			} else {
+				widen();
+				table.set(key, next++);
+			}
+			prefix = data[i];
+		}
+	}
+	emit(prefix);
+	widen();
+	emit(eoi);
+	if (accBits)
+		out.push(tiff ? (acc << (8 - accBits)) & 255 : acc);
+	return Uint8Array.from(out);
+}

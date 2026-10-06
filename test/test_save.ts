@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import {Image, PlaneName, PNG, PSD, TGA} from '../dist/index';
+import {Image, PlaneName, PNG, PSD, TGA, TIFF} from '../dist/index';
 
 const W = 37, H = 23;
 
@@ -26,6 +26,18 @@ export const images = {
 	deep:		image('RGB', 3, (x, y, c) => noise(x, y, c) * 251 + c, Uint16Array),
 };
 
+// an image of several layers, as a multi-page or animated file loads
+class Layers extends Image {
+	constructor(public layers: Image[]) {
+		super('2d-array', W, H);
+		this.depth = layers.length;
+	}
+	getLayer(layer: string | number) {
+		return this.layers[+layer];
+	}
+}
+const layered = new Layers([images.rgb, images.grey, images.indexed]);
+
 export async function same(a: Image, b: Image, plane: PlaneName, array: Uint8ArrayConstructor | Uint16ArrayConstructor) {
 	const [pa, pb] = await Promise.all([a.getPixels({plane, array}), b.getPixels({plane, array})]);
 	assert.deepEqual([pb.width, pb.height], [pa.width, pa.height]);
@@ -42,6 +54,7 @@ const lossless: [string, Format, Uint8ArrayConstructor | Uint16ArrayConstructor]
 	['png', PNG, Uint16Array],
 	['tga', TGA, Uint8Array],
 	['psd', PSD, Uint8Array],
+	['tiff', TIFF, Uint8Array],
 ];
 
 (async () => {
@@ -51,6 +64,11 @@ const lossless: [string, Format, Uint8ArrayConstructor | Uint16ArrayConstructor]
 			console.log(`ok   ${format} ${name}`);
 		}
 	}
+
+	const tiff = await TIFF.load(await TIFF.save(layered));
+	for (let layer = 0; layer < layered.depth!; layer++)
+		await same(layered.layers[layer], tiff.getLayer(layer)!, 'RGBA', Uint8Array);
+	console.log(`ok   tiff pages`);
 })().catch(error => {
 	console.error(`FAIL ${error.stack}`);
 	process.exitCode = 1;
