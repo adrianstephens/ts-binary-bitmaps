@@ -104,7 +104,7 @@ const TIFFTag = {
 	ColorMap:					{tag: 0x0140, default: undefined as number[] | undefined},
 	TileWidth:					{tag: 0x0142, default: 0 as number},
 	TileLength:					{tag: 0x0143, default: 0 as number},
-	TileOffsets:				{tag: 0x0144, default: undefined as number[] | undefined},
+	TileOffsets:				{tag: 0x0144, default: [] as number[]},
 	TileByteCounts:				{tag: 0x0145, default: [] as number[]},
 	ExtraSamples:				{tag: 0x0152, default: TIFFExtraSamples.Unspecified as Values<typeof TIFFExtraSamples>},
 	SampleFormat:				{tag: 0x0153, default: TIFFSampleFormat.UInt as Values<typeof TIFFSampleFormat>},
@@ -119,6 +119,8 @@ const TIFFTag = {
 type Tags = {[K in keyof typeof TIFFTag]: (typeof TIFFTag)[K]['default'];}
 const defaultTags = Object.fromEntries(Object.entries(TIFFTag).map(([k, v]) => [k, v.default])) as Tags;
 const reverseTags = Object.fromEntries(Object.entries(TIFFTag).map(([k, v]) => [v.tag, k]));
+// tags whose values are a list even when the file has just one (a single strip, a grey image's one BitsPerSample)
+const listTags = new Set<number>(Object.values(TIFFTag).filter(t => Array.isArray(t.default)).map(t => t.tag));
 
 //-----------------------------------------------------------------------------
 // IFD tag reading
@@ -176,7 +178,7 @@ const TIFFEntry = {
 const TIFFIFDSpec0 = {};
 const TIFFIFDSpec = Object.assign(TIFFIFDSpec0, {
 	entries:	bin.as(bin.Array(u16, TIFFEntry),
-		entries => Object.fromEntries(entries.map(e => [reverseTags[e.tag] ?? e.tag, e.values])) as unknown as Tags
+		entries => Object.fromEntries(entries.map(e => [reverseTags[e.tag] ?? e.tag, listTags.has(e.tag) && !Array.isArray(e.values) ? [e.values] : e.values])) as unknown as Tags
 	),
 	next: bin.Offset(s => {const off = u32.get(s); return off ? off - s.masterOffset : 0; }, TIFFIFDSpec0, true)
 });
@@ -284,9 +286,9 @@ function chunkGetter(data: Uint8Array, tags: Tags): (bitsPerPixel: number, plane
 
 	const width = tags.ImageWidth, height = tags.ImageLength;
 
-	return tags.TileOffsets
+	return tags.TileOffsets.length
 		? async (bitsPerPixel, plane) => {
-			const tileOffsets		= tags.TileOffsets!;
+			const tileOffsets		= tags.TileOffsets;
 			const rowBytes			= ((width * bitsPerPixel) + 7) >> 3;
 			const raw				= new Uint8Array(height * rowBytes);
 			const tileRowBytes		= ((tags.TileWidth * bitsPerPixel) + 7) >> 3;
