@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, putRgb, to255} from './common';
+import {Image, putRgb, to255, saveable, runLength} from './common';
 
 const u8  = bin.UINT8;
 const u16 = bin.UINT16_LE;
@@ -43,16 +43,20 @@ function decodeRLE(raw: Uint8Array, bytesPerPixel: number, numPixels: number): U
 	return out;
 }
 
+// the header's fields, from wherever in it a pixel spec sits: grey and colour-mapped pixels are one Switch shallower than true-colour ones
+const header = (s: bin.interop._stream, field: 'width' | 'height') => s.lookupObj<number>(field)!;
+
 function RLEPixels<T>(arrayType: bin.typedArray.TypedArrayConstructor<T>) {
 	const bpp = arrayType.BYTES_PER_ELEMENT!;
-	return {pixels: bin.as(bin.Remainder, (raw: Uint8Array, s) => {
-		const {width, height} = s.obj.obj;
-		return arrayType.from(decodeRLE(raw, bpp, width * height));
+	return {pixels: bin.as(bin.Remainder, {
+		to: (raw: Uint8Array, s) => arrayType.from(decodeRLE(raw, bpp, header(s, 'width') * header(s, 'height'))),
+		// packets kept within a row, as TGA 2.0 asks
+		from: (pixels: bin.typedArray.TypedArray<T>, s) => runLength(new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength), bpp, header(s, 'width'), n => 0x7f + n),
 	})};
 }
 
 function rawPixels<T>(arrayType: bin.typedArray.TypedArrayConstructor<T>) {
-	return {pixels: bin.Buffer(s => s.obj.obj.width * s.obj.obj.height, arrayType)};
+	return {pixels: bin.Buffer(s => header(s, 'width') * header(s, 'height'), arrayType)};
 }
 
 const TGASpec = {
@@ -158,5 +162,31 @@ export class TGA extends Image {
 
 	static load(data: Uint8Array): TGA {
 		return new TGA(bin.read(new bin.stream(data), TGASpec));
+	}
+
+	// A run-length coded TGA of the image as it is: its palette indices, grey, or colour with alpha if it has any
+	static async save(image: Image): Promise<Uint8Array> {
+		const {plane, width, height, pixels, palette} = await saveable(image, ['I', 'Y', 'RGB', 'RGBA']);
+		const colour = (i: number) => ({r: pixels[i], g: pixels[i + 1], b: pixels[i + 2], a: pixels[i + 3]});
+		const s = new bin.growingStream();
+		bin.write(s, TGASpec, {
+			idLength:			0,
+			colorMapType:		palette ? TGAColorMapType.Present : TGAColorMapType.None,
+			imageType:			plane === 'I' ? TGAImageType.RLEColorMapped : plane === 'Y' ? TGAImageType.RLEGrayscale : TGAImageType.RLETrueColor,
+			colorMapOrigin:		0,
+			colorMapLength:		palette?.length ?? 0,
+			colorMapDepth:		palette ? 24 : 0,
+			xOrigin:			0,
+			yOrigin:			0,
+			width, height,
+			bitsPerPixel:		{I: 8, Y: 8, RGB: 24, RGBA: 32}[plane],
+			imageDescriptor:	{attributeBits: plane === 'RGBA' ? 8 : 0, originRight: 0, originTop: 1, reserved: 0},
+			imageId:			new Uint8Array(0),
+			colorMap:			palette && BGR24Array.from(palette.map(([r, g, b]) => ({r, g, b}))),
+			pixels:				plane === 'RGB' ? BGR24Array.from(Array.from({length: width * height}, (_, i) => colour(i * 3)))
+							:	plane === 'RGBA' ? BGRA32Array.from(Array.from({length: width * height}, (_, i) => colour(i * 4)))
+							:	pixels,
+		});
+		return s.terminate();
 	}
 }

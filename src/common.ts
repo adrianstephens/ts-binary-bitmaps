@@ -378,8 +378,8 @@ export async function getPixels(image: Image, options: Options, unpalette?: (col
 export type SavePlane = 'I' | 'Y' | 'YA' | 'RGB' | 'RGBA';
 
 // An image as a format stores it: palette indices with their palette, or interleaved grey or colour samples
-export interface Saveable {
-	plane:		SavePlane;
+export interface Saveable<P extends SavePlane = SavePlane> {
+	plane:		P;
 	width:		number;
 	height:		number;
 	pixels:		Uint8Array | Uint16Array;
@@ -397,7 +397,7 @@ const FALLBACK: Record<SavePlane, SavePlane[]> = {
 
 // `layer` of an image as the first of `planes` that holds it as it is (indices with its palette, grey, colour, either with
 // alpha), else as the nearest a format can store; 16-bit samples when `deep` and the image has more than 8 bits of them
-export async function saveable(image: Image, planes: SavePlane[], {layer = 0, deep = false} = {}): Promise<Saveable> {
+export async function saveable<P extends SavePlane>(image: Image, planes: P[], {layer = 0, deep = false} = {}): Promise<Saveable<P>> {
 	const source	= image.depth && image.getLayer(layer) || image;
 	const options	= source === image && image.depth ? {layer} : {};
 	const names		= Object.keys(source.planes);
@@ -405,7 +405,7 @@ export async function saveable(image: Image, planes: SavePlane[], {layer = 0, de
 	const own: SavePlane = source.planes.I && source.unpalette && !alpha ? 'I'
 		: names.every(n => n === 'Y' || n === 'A' || n === 'YA') ? (alpha ? 'YA' : 'Y')
 		: alpha ? 'RGBA' : 'RGB';
-	const plane		= [own, ...FALLBACK[own]].find(p => planes.includes(p))!;
+	const plane		= [own, ...FALLBACK[own]].find((p): p is P => planes.some(q => q === p))!;
 	const {width, height, pixels} = await source.getPixels({...options, plane, array: deep ? Uint16Array : Uint8Array});
 
 	if (plane === 'I')
@@ -413,4 +413,29 @@ export async function saveable(image: Image, planes: SavePlane[], {layer = 0, de
 
 	const max = sampleMax(pixels);
 	return {plane, width, height, pixels: pixels instanceof Uint16Array && pixels.some(v => v % 257) ? pixels : Uint8Array.from(pixels, v => Math.round(v * 255 / max))};
+}
+
+// Run-length coding of `src`'s `size`-byte elements a row of `width` at a time, each run of a repeated element and each
+// stretch of others led by a byte: `repeat(n)` for a run of n, n - 1 for a stretch of n (both at most 128)
+export function runLength(src: Uint8Array, size: number, width: number, repeat: (n: number) => number): Uint8Array {
+	const out: number[] = [];
+	const same = (i: number, j: number) => src.subarray(i * size, (i + 1) * size).every((v, k) => v === src[j * size + k]);
+	for (let row = 0; row < src.length / size; row += width) {
+		const end = row + width;
+		for (let i = row; i < end;) {
+			let run = 1;
+			while (run < 128 && i + run < end && same(i, i + run))
+				run++;
+			const start = i;
+			if (run > 1) {
+				out.push(repeat(run), ...src.subarray(i * size, (i + 1) * size));
+				i += run;
+			} else {
+				while (i < end && i - start < 128 && !(i + 1 < end && same(i, i + 1)))
+					i++;
+				out.push(i - start - 1, ...src.subarray(start * size, i * size));
+			}
+		}
+	}
+	return Uint8Array.from(out);
 }

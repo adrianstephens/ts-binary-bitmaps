@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import {Image, PlaneName, PNG} from '../dist/index';
+import {Image, PlaneName, PNG, TGA} from '../dist/index';
 
 const W = 37, H = 23;
 
@@ -26,17 +26,29 @@ export const images = {
 	deep:		image('RGB', 3, (x, y, c) => noise(x, y, c) * 251 + c, Uint16Array),
 };
 
-export async function same(a: Image, b: Image, plane: PlaneName, array?: Uint16ArrayConstructor) {
+export async function same(a: Image, b: Image, plane: PlaneName, array: Uint8ArrayConstructor | Uint16ArrayConstructor) {
 	const [pa, pb] = await Promise.all([a.getPixels({plane, array}), b.getPixels({plane, array})]);
 	assert.deepEqual([pb.width, pb.height], [pa.width, pa.height]);
 	assert.deepEqual(Array.from(pb.pixels), Array.from(pa.pixels));
 }
 
+interface Format {
+	save(image: Image): Promise<Uint8Array>;
+	load(data: Uint8Array): Image | Promise<Image>;
+}
+
+// the formats that store every test image as it is, and the depth they store it at
+const lossless: [string, Format, Uint8ArrayConstructor | Uint16ArrayConstructor][] = [
+	['png', PNG, Uint16Array],
+	['tga', TGA, Uint8Array],
+];
+
 (async () => {
-	for (const [name, img] of Object.entries(images)) {
-		const png = await PNG.load(await PNG.save(img));
-		await same(img, png, 'RGBA', name === 'deep' ? Uint16Array : undefined);
-		console.log(`ok   png ${name}`);
+	for (const [format, {save, load}, array] of lossless) {
+		for (const [name, img] of Object.entries(images)) {
+			await same(img, await load(await save(img)), 'RGBA', array);
+			console.log(`ok   ${format} ${name}`);
+		}
 	}
 })().catch(error => {
 	console.error(`FAIL ${error.stack}`);
