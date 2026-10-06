@@ -299,7 +299,7 @@ const PSDSpec = {
 			opacity:			u8,
 			kind:				u8,
 		}, true),
-	}),
+	}, true),
 	body: bin.Remainder
 };
 
