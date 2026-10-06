@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import {Image, PlaneName, PNG, PSD, TGA, TIFF} from '../dist/index';
+import {Image, PlaneName, GIF, PNG, PSD, TGA, TIFF} from '../dist/index';
 
 const W = 37, H = 23;
 
@@ -24,6 +24,7 @@ export const images = {
 	rgb:		image('RGB', 3, noise),
 	rgba:		image('RGBA', 4, (x, y, c) => c === 3 ? (y * 11) & 255 : noise(x, y, c)),
 	deep:		image('RGB', 3, (x, y, c) => noise(x, y, c) * 251 + c, Uint16Array),
+	gradient:	image('RGB', 3, (x, y, c) => [x * 7, y * 11, (x * y) & 255][c]),
 };
 
 // an image of several layers, as a multi-page or animated file loads
@@ -42,6 +43,25 @@ export async function same(a: Image, b: Image, plane: PlaneName, array: Uint8Arr
 	const [pa, pb] = await Promise.all([a.getPixels({plane, array}), b.getPixels({plane, array})]);
 	assert.deepEqual([pb.width, pb.height], [pa.width, pa.height]);
 	assert.deepEqual(Array.from(pb.pixels), Array.from(pa.pixels));
+}
+
+// The largest and mean colour error of b's opaque pixels against a's, with a's alpha taken as GIF keeps it (under half is
+// transparent); alpha must match exactly
+async function quantised(a: Image, b: Image) {
+	const [pa, pb] = await Promise.all([a.getPixels({plane: 'RGBA', array: Uint8Array}), b.getPixels({plane: 'RGBA'})]);
+	let worst = 0, total = 0, opaque = 0;
+	for (let i = 0; i < pa.pixels.length; i += 4) {
+		assert.equal(pb.pixels[i + 3], pa.pixels[i + 3] < 128 ? 0 : 255);
+		if (pb.pixels[i + 3]) {
+			opaque++;
+			for (let k = 0; k < 3; k++) {
+				const d = Math.abs(pa.pixels[i + k] - pb.pixels[i + k]);
+				worst = Math.max(worst, d);
+				total += d;
+			}
+		}
+	}
+	return {worst, mean: total / (opaque * 3)};
 }
 
 interface Format {
@@ -69,6 +89,18 @@ const lossless: [string, Format, Uint8ArrayConstructor | Uint16ArrayConstructor]
 	for (let layer = 0; layer < layered.depth!; layer++)
 		await same(layered.layers[layer], tiff.getLayer(layer)!, 'RGBA', Uint8Array);
 	console.log(`ok   tiff pages`);
+
+	// GIF keeps up to 256 colours exactly; the gradient has about 850, which the median cut must stay near
+	for (const [name, img] of Object.entries(images)) {
+		const {worst, mean} = await quantised(img, GIF.load(await GIF.save(img)));
+		assert.ok(name === 'gradient' ? worst <= 32 && mean <= 8 : worst === 0, `${name}: worst ${worst}, mean ${mean}`);
+		console.log(`ok   gif ${name}`);
+	}
+
+	const gif = GIF.load(await GIF.save(layered));
+	for (let layer = 0; layer < layered.depth!; layer++)
+		await same(layered.layers[layer], gif.getLayer(layer)!, 'RGBA', Uint8Array);
+	console.log(`ok   gif frames`);
 })().catch(error => {
 	console.error(`FAIL ${error.stack}`);
 	process.exitCode = 1;

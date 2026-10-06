@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, Result} from './common';
+import {Image, Options, Result, saveable, lzwEncode} from './common';
 
 const u8 = bin.UINT8;
 const u16 = bin.UINT16_LE;
@@ -88,10 +88,30 @@ function decompressGIFLZW(minCodeSize: number, data: Uint8Array, out: Uint8Array
 	return length;
 }
 
-const GIFSubBlocks = bin.as(bin.RemainingArray(bin.FuncType(s => {
-	const blockSize = bin.read(s, u8);
-	return blockSize ? bin.Buffer(blockSize) : undefined;
-})), bin.typedArray.concatenate);
+// Data sub-blocks, each led by its size and ended by an empty one, read as one buffer. Written as full as they go, after
+// a first block of `header(s)` bytes: an extension's fixed part, which decoders expect in a block of its own
+function GIFSubBlocks(header = (_s: bin._stream) => 255): bin.TypeT<Uint8Array> {
+	return {
+		get: s => {
+			const blocks: Uint8Array[] = [];
+			for (let size; (size = u8.get(s));)
+				blocks.push(bin.Buffer(size).get(s));
+			return bin.typedArray.concatenate(blocks);
+		},
+		put: (s, v) => {
+			for (let i = 0, size = Math.min(header(s), v.length); i < v.length; i += size, size = Math.min(255, v.length - i)) {
+				u8.put(s, size);
+				s.write_view(v.subarray(i, i + size));
+			}
+			u8.put(s, 0);
+		},
+	};
+}
+
+// the rows of an interlaced image in the order it stores them
+const interlacedRows = (height: number) => [[0, 8], [4, 8], [2, 4], [1, 2]].flatMap(([start, step]) =>
+	Array.from({length: Math.max(0, Math.ceil((height - start) / step))}, (_, i) => start + i * step)
+);
 
 const GIFImage = {
 	left:			u16,
@@ -108,23 +128,25 @@ const GIFImage = {
 
 	localPalette: 	bin.Optional(s => s.obj.packed.localColorTableFlag, bin.Buffer(s => 1 << (s.obj.packed.localColorTableSize + 1), RGB24Array)),
 	lzwMinCodeSize:	u8,
-	indices:		bin.as(GIFSubBlocks, (lzwData: Uint8Array, s) => {
-		const {width, height, packed, lzwMinCodeSize } = s.obj as any;
-		const indices 	= new Uint8Array(width * height);
-		const len		= decompressGIFLZW(lzwMinCodeSize, lzwData, indices);
-		if (len !== width * height)
-			throw new Error(`Invalid GIF LZW output length ${len}, expected ${width * height}`);
+	indices:		bin.as(GIFSubBlocks(), {
+		to: (lzwData: Uint8Array, s) => {
+			const {width, height, packed, lzwMinCodeSize } = s.obj as any;
+			const indices 	= new Uint8Array(width * height);
+			const len		= decompressGIFLZW(lzwMinCodeSize, lzwData, indices);
+			if (len !== width * height)
+				throw new Error(`Invalid GIF LZW output length ${len}, expected ${width * height}`);
 
-		if (packed.interlaceFlag) {
-			const out = new Uint8Array(width * height);
-			let offset = 0;
-			for (const [start, step] of [[0, 8], [4, 8], [2, 4], [1, 2]] as const) {
-				for (let y = start; y < height && offset < indices.length; y += step, offset += width) 
-					out.set(indices.subarray(offset, offset + width), y * width);
+			if (packed.interlaceFlag) {
+				const out = new Uint8Array(width * height);
+				interlacedRows(height).forEach((y, row) => out.set(indices.subarray(row * width, (row + 1) * width), y * width));
+				return out;
 			}
-			return out;
-		}
-		return indices;
+			return indices;
+		},
+		from: (indices: Uint8Array, s) => {
+			const {width, height, packed, lzwMinCodeSize} = s.obj;
+			return lzwEncode(packed.interlaceFlag ? bin.typedArray.concatenate(interlacedRows(height).map(y => indices.subarray(y * width, (y + 1) * width))) : indices, lzwMinCodeSize);
+		},
 	}),
 };
 
@@ -143,32 +165,51 @@ const GIFExtensionType = {
 	app:		0xff,
 } as const;
 
+const GIFExtensionData = bin.Switch('label', {
+	[GIFExtensionType.text]: {
+		left:			u16,
+		top:			u16,
+		width:			u16,
+		height:			u16,
+		cell_width:		u8, cell_height: u8,
+		flags:			u8,
+		foreground:		u8, background: u8
+	},
+	[GIFExtensionType.control]: {
+		packed:			bin.BitFields({has_transparent:1, userinput:1, disposal:3, unused:3}),
+		delay:			u16,
+		transparent:	u8,
+	},
+	[GIFExtensionType.comment]: {
+		comment:		bin.RemainingString(),
+	},
+	[GIFExtensionType.app]: {//app
+		app:			bin.String(8),
+		authentication: bin.String(3),
+		rest:			bin.Remainder,
+	}
+});
+
+// the size of each extension's fixed part (a comment has none)
+const GIFExtensionHeader: Record<number, number> = {
+	[GIFExtensionType.text]:	12,
+	[GIFExtensionType.control]:	4,
+	[GIFExtensionType.comment]:	255,
+	[GIFExtensionType.app]:		11,
+};
+
+// an extension's data is read into the extension itself; written from either
 const GIFExtension = {
 	label:	u8,
-	data:	bin.as(GIFSubBlocks, (data, s) => new bin.stream(data as Uint8Array).read(bin.Switch('label', {
-		[GIFExtensionType.text]: {
-			left:			u16,
-			top:			u16,
-			width:			u16,
-			height:			u16,
-			cell_width:		u8, cell_height: u8,
-			flags:			u8,
-			foreground:		u8, background: u8
+	data:	bin.as(GIFSubBlocks(s => GIFExtensionHeader[s.obj.label]), {
+		to: (data: Uint8Array, s) => new bin.stream(data).read(GIFExtensionData, s.obj),
+		from: (data: object, s) => {
+			const w = new bin.growingStream();
+			w.obj = {...s.obj, ...data};
+			bin.write(w, GIFExtensionData, w.obj);
+			return w.terminate();
 		},
-		[GIFExtensionType.control]: {
-			packed:			bin.BitFields({has_transparent:1, userinput:1, disposal:3, unused:3}),
-			delay:			u16,
-			transparent:	u8,
-		},
-		[GIFExtensionType.comment]: {
-			comment:		bin.RemainingString(),
-		},
-		[GIFExtensionType.app]: {//app
-			app:			bin.String(8),
-			authentication: bin.String(3),
-			rest:			bin.Remainder,
-		}
-	}), s.obj))
+	}),
 };
 
 
@@ -201,6 +242,87 @@ const GIFSpec = {
 		[GIFBlockType.eof]:			bin.Const(undefined),
 	})}),
 };
+
+//-----------------------------------------------------------------------------
+// saving
+//-----------------------------------------------------------------------------
+
+type Colour = [number, number, number];
+const black: Colour = [0, 0, 0];
+
+// Up to `size` colours standing for those in `counts` (each with its number of pixels), by median cut: the box of colours
+// widest in any channel is split at its median pixel in that channel until each box is one colour or there are `size`
+// boxes. A colour's index is its box's, whose entry is the box's mean.
+function medianCut(counts: Map<number, number>, size: number) {
+	const channel	= (c: number, k: number) => c >> (16 - 8 * k) & 255;
+	const box		= (colours: number[]) => {
+		const ranges	= [0, 1, 2].map(k => colours.reduce((hi, c) => Math.max(hi, channel(c, k)), 0) - colours.reduce((lo, c) => Math.min(lo, channel(c, k)), 255));
+		const k			= ranges.indexOf(Math.max(...ranges));
+		return {colours, k, range: ranges[k]};
+	};
+	const boxes = counts.size ? [box([...counts.keys()])] : [];
+	while (boxes.length < size) {
+		const widest = boxes.reduce<ReturnType<typeof box> | undefined>((a, b) => b.range > (a?.range ?? 0) ? b : a, undefined);
+		if (!widest)
+			break;
+		const {colours, k} = widest;
+		colours.sort((a, b) => channel(a, k) - channel(b, k));
+		const half = colours.reduce((n, c) => n + counts.get(c)!, 0) / 2;
+		let m = 1;
+		for (let n = counts.get(colours[0])!; m < colours.length - 1 && n < half; m++)
+			n += counts.get(colours[m])!;
+		boxes.splice(boxes.indexOf(widest), 1, box(colours.slice(0, m)), box(colours.slice(m)));
+	}
+
+	const index		= new Map<number, number>();
+	const palette	= boxes.map(({colours}, i): Colour => {
+		const total	= colours.reduce((n, c) => n + counts.get(c)!, 0);
+		const mean	= (k: number) => Math.round(colours.reduce((sum, c) => sum + channel(c, k) * counts.get(c)!, 0) / total);
+		colours.forEach(c => index.set(c, i));
+		return [mean(0), mean(1), mean(2)];
+	});
+	return {palette, index};
+}
+
+const DEFAULT_DELAY = 10;	// hundredths of a second, for layers that aren't GIF frames
+
+// A layer as a frame: its palette indices as they are, else its colours' by median cut, with pixels under half alpha
+// sharing one more entry
+async function frameOf(image: Image, layer: number) {
+	const source	= image.getLayer(layer);
+	const delay		= source instanceof GIFFrame ? source.delay : DEFAULT_DELAY;
+	const {plane, width, height, pixels, palette} = await saveable(image, ['I', 'RGB', 'RGBA'], {layer});
+	if (palette)
+		return {width, height, delay, indices: pixels, palette, transparent: undefined};
+
+	const channels	= plane === 'RGBA' ? 4 : 3;
+	const n			= width * height;
+	const clear		= (i: number) => channels === 4 && pixels[i * 4 + 3] < 128;
+	const rgb		= (i: number) => pixels[i * channels] << 16 | pixels[i * channels + 1] << 8 | pixels[i * channels + 2];
+	const counts	= new Map<number, number>();
+	for (let i = 0; i < n; i++) {
+		if (!clear(i))
+			counts.set(rgb(i), (counts.get(rgb(i)) ?? 0) + 1);
+	}
+	const clears	= n - [...counts.values()].reduce((a, b) => a + b, 0);
+	const cut		= medianCut(counts, clears ? 255 : 256);
+	const transparent = clears ? cut.palette.length : undefined;
+	return {
+		width, height, delay,
+		indices:	Uint8Array.from({length: n}, (_, i) => clear(i) ? transparent! : cut.index.get(rgb(i))!),
+		palette:	transparent === undefined ? cut.palette : [...cut.palette, black],
+		transparent,
+	};
+}
+
+// a palette as a colour table, padded to the power of two its size field gives
+function colourTable(palette: Colour[]) {
+	const bits = Math.max(1, Math.ceil(Math.log2(palette.length)));
+	return {bits, colours: RGB24Array.from(Array.from({length: 1 << bits}, (_, i) => {
+		const [r, g, b] = palette[i] ?? black;
+		return {r, g, b};
+	}))};
+}
 
 class GIFFrame extends Image {
 	constructor(img: bin.ReadType<typeof GIFImage>, public delay: number, transparent: number | undefined, globalPalette: bin.typedArray.TypedArray<bin.typedArray.TypedElement<typeof RGB24Array>>) {
@@ -273,5 +395,48 @@ export class GIF extends Image {
 
 	static load(data: Uint8Array): GIF {
 		return new GIF(bin.read(new bin.stream(data), GIFSpec));
+	}
+
+	// A GIF with a frame for each of the image's layers: palette indices as they are, colours cut to 256, and pixels under
+	// half alpha transparent
+	static async save(image: Image): Promise<Uint8Array> {
+		const frames	= await Promise.all(Array.from({length: image.depth ?? 1}, (_, layer) => frameOf(image, layer)));
+		const global	= colourTable(frames[0].palette);
+		const s = new bin.growingStream();
+		bin.write(s, GIFSpec, {
+			version:		'89a',
+			width:			image.width,
+			height:			image.height,
+			packed:			{globalColorTableSize: global.bits - 1, sortFlag: 0, colorResolution: 7, globalColorTableFlag: 1},
+			bgColorIndex:	0,
+			pixelAspect:	0,
+			globalPalette:	global.colours,
+			blocks: [
+				// loop forever
+				...frames.length > 1 ? [{token: GIFBlockType.extension, label: GIFExtensionType.app, data: {app: 'NETSCAPE', authentication: '2.0', rest: Uint8Array.of(1, 0, 0)}}] : [],
+				...frames.flatMap(({width, height, indices, palette, transparent, delay}, i) => {
+					const local = i > 0 && JSON.stringify(palette) !== JSON.stringify(frames[0].palette) ? colourTable(palette) : undefined;
+					return [
+						...transparent !== undefined || frames.length > 1 ? [{token: GIFBlockType.extension, label: GIFExtensionType.control, data: {
+							packed:			{has_transparent: transparent !== undefined ? 1 : 0, userinput: 0, disposal: 2, unused: 0},
+							delay,
+							transparent:	transparent ?? 0,
+						}}] : [],
+						{
+							token:			GIFBlockType.image,
+							left:			0,
+							top:			0,
+							width, height,
+							packed:			{localColorTableSize: local ? local.bits - 1 : 0, reserved: 0, sortFlag: 0, interlaceFlag: 0, localColorTableFlag: local ? 1 : 0},
+							localPalette:	local?.colours,
+							lzwMinCodeSize:	Math.max(2, (local ?? global).bits),
+							indices,
+						},
+					];
+				}),
+				{token: GIFBlockType.eof},
+			],
+		});
+		return s.terminate();
 	}
 };
