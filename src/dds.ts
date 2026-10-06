@@ -1,7 +1,9 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, PlaneName, PlaneType, Result, Type, putRgb, putRgba, ycbcrToRgb, to255, mipSize, toArray} from './common';
+import {Image, Options, PlaneName, PlaneType, Result, Type, putRgb, putRgba, ycbcrToRgb, to255, mipSize, toArray, saveable, ownPlane} from './common';
 
 const u32 = bin.UINT32_LE;
+// a structure's size that counts its own four bytes
+const sizeWithSelf = bin.as(u32, n => n - 4, n => n + 4);
 
 //-----------------------------------------------------------------------------
 // DDS
@@ -469,7 +471,7 @@ const DX10_MISC_FLAGS2 = {
 
 const DDSSpec = {
 	magic:	bin.Expect(bin.String(4, 'latin1'), 'DDS '),
-	header:	bin.Size(s => u32.get(s) - 4, {
+	header:	bin.Size(sizeWithSelf, {
 		flags:				bin.as(u32, bin.Flags(DDSFlags)),
 		height:				u32,
 		width:				u32,
@@ -477,7 +479,7 @@ const DDSSpec = {
 		depth:				u32,
 		mipMapCount:		u32,
 		reserved1:			bin.Buffer(11, Uint32Array),
-		ddspf:				bin.Size(s => u32.get(s) - 4, {
+		ddspf:				bin.Size(sizeWithSelf, {
 			flags:			bin.as(u32, bin.Flags(DDSPixelFormatFlags)),
 			fourCC:			bin.String(4, 'latin1'),
 			RGBBitCount:	u32,
@@ -767,5 +769,42 @@ export class DDS extends Image {
 			console.log(e);
 		}
 		return new DDS(dds, plane, mips);
+	}
+
+	// An uncompressed DDS (no mips) of the image's colour as R8G8B8A8, its alpha marked if any layer has it: a cube's faces
+	// and a volume's slices under the legacy header, an array's layers (which that can't express) under DX10's. Always 32
+	// bits: no 24-bit layout is read both by DirectX (blue first) and by macOS (red first)
+	static async save(image: Image): Promise<Uint8Array> {
+		const count		= image.depth ?? 1;
+		const cube		= image.type === 'cube';
+		const volume	= image.type === '3d';
+		const array		= count > 1 && !cube && !volume;
+		const layers	= await Promise.all(Array.from({length: count}, (_, layer) => saveable(image, ['RGBA'], {layer})));
+		const alpha		= Array.from({length: count}, (_, layer) => ownPlane(image, layer)).some(p => p.endsWith('A'));
+		const {width, height} = layers[0];
+
+		const s = new bin.growingStream();
+		bin.write(s, DDSSpec, {
+			header: {
+				flags:				{CAPS: true, HEIGHT: true, WIDTH: true, PITCH: true, PIXELFORMAT: true, ...volume ? {DEPTH: true} : {}},
+				height, width,
+				pitchOrLinearSize:	width * 4,
+				depth:				volume ? count : 0,
+				mipMapCount:		0,
+				reserved1:			new Uint32Array(11),
+				ddspf: array
+					? {flags: {FOURCC: true}, fourCC: 'DX10', RGBBitCount: 0, RBitMask: 0, GBitMask: 0, BBitMask: 0, ABitMask: 0}
+					: {flags: {RGB: true, ...alpha ? {ALPHA: true} : {}}, fourCC: '\0\0\0\0', RGBBitCount: 32, RBitMask: 0xff, GBitMask: 0xff00, BBitMask: 0xff0000, ABitMask: alpha ? 0xff000000 : 0},
+				caps:				{TEXTURE: true, ...count > 1 ? {COMPLEX: true} : {}},
+				caps2:				cube ? {CUBEMAP: true, CUBEMAP_POSITIVEX: true, CUBEMAP_NEGATIVEX: true, CUBEMAP_POSITIVEY: true, CUBEMAP_NEGATIVEY: true, CUBEMAP_POSITIVEZ: true, CUBEMAP_NEGATIVEZ: true}
+									: volume ? {VOLUME: true} : {},
+				caps3:				{},
+				caps4:				0,
+				reserved2:			0,
+			},
+			dx10:	array ? {dxgiFormat: 'R8G8B8A8_UNORM', resourceDimension: 'TEXTURE2D', miscFlag: {}, arraySize: count, miscFlags2: {}} : undefined,
+			body:	bin.typedArray.concatenate(layers.map(l => l.pixels)),
+		});
+		return s.terminate();
 	}
 };

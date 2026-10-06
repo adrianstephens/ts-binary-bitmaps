@@ -395,18 +395,27 @@ const FALLBACK: Record<SavePlane, SavePlane[]> = {
 	RGBA:	['RGB'],
 };
 
+// the image `layer` of an image is (itself if it has no layers of their own)
+const layerOf = (image: Image, layer: number) => image.depth && image.getLayer(layer) || image;
+
+// What `layer` of an image holds as it is: palette indices (without alpha), grey or colour, each with alpha or not
+export function ownPlane(image: Image, layer = 0): SavePlane {
+	const source	= layerOf(image, layer);
+	const names		= Object.keys(source.planes);
+	const alpha		= names.some(n => n.endsWith('A'));
+	return source.planes.I && source.unpalette && !alpha ? 'I'
+		: names.every(n => n === 'Y' || n === 'A' || n === 'YA') ? (alpha ? 'YA' : 'Y')
+		: alpha ? 'RGBA' : 'RGB';
+}
+
 // `layer` of an image as the first of `planes` that holds it as it is (indices with its palette, grey, colour, either with
 // alpha), else as the nearest a format can store; 16-bit samples when `deep` and the image has more than 8 bits of them
 export async function saveable<P extends SavePlane>(image: Image, planes: P[], options: {layer?: number, deep: true}): Promise<Saveable<P, Uint8Array | Uint16Array>>;
 export async function saveable<P extends SavePlane>(image: Image, planes: P[], options?: {layer?: number}): Promise<Saveable<P>>;
 export async function saveable<P extends SavePlane>(image: Image, planes: P[], {layer = 0, deep = false} = {}): Promise<Saveable<P, Uint8Array | Uint16Array>> {
-	const source	= image.depth && image.getLayer(layer) || image;
+	const source	= layerOf(image, layer);
 	const options	= source === image && image.depth ? {layer} : {};
-	const names		= Object.keys(source.planes);
-	const alpha		= names.some(n => n.endsWith('A'));
-	const own: SavePlane = source.planes.I && source.unpalette && !alpha ? 'I'
-		: names.every(n => n === 'Y' || n === 'A' || n === 'YA') ? (alpha ? 'YA' : 'Y')
-		: alpha ? 'RGBA' : 'RGB';
+	const own		= ownPlane(image, layer);
 	const plane		= [own, ...FALLBACK[own]].find((p): p is P => planes.some(q => q === p))!;
 	const {width, height, pixels} = await source.getPixels({...options, plane, array: deep ? Uint16Array : Uint8Array});
 

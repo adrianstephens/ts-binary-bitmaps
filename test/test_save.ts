@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import {Image, PlaneName, GIF, JPEG, PNG, PSD, TGA, TIFF} from '../dist/index';
+import {Image, PlaneName, Type, DDS, GIF, JPEG, PNG, PSD, TGA, TIFF} from '../dist/index';
 
 const W = 37, H = 23;
 
@@ -30,8 +30,8 @@ export const images = {
 
 // an image of several layers, as a multi-page or animated file loads
 class Layers extends Image {
-	constructor(public layers: Image[]) {
-		super('2d-array', W, H);
+	constructor(public layers: Image[], type: Type = '2d-array') {
+		super(type, W, H);
 		this.depth = layers.length;
 	}
 	getLayer(layer: string | number) {
@@ -40,7 +40,7 @@ class Layers extends Image {
 }
 const layered = new Layers([images.rgb, images.grey, images.indexed]);
 
-export async function same(a: Image, b: Image, plane: PlaneName, array: Uint8ArrayConstructor | Uint16ArrayConstructor) {
+export async function same(a: Image, b: Pick<Image, 'getPixels'>, plane: PlaneName, array: Uint8ArrayConstructor | Uint16ArrayConstructor) {
 	const [pa, pb] = await Promise.all([a.getPixels({plane, array}), b.getPixels({plane, array})]);
 	assert.deepEqual([pb.width, pb.height], [pa.width, pa.height]);
 	assert.deepEqual(Array.from(pb.pixels), Array.from(pa.pixels));
@@ -82,6 +82,7 @@ const lossless: [string, Format, Uint8ArrayConstructor | Uint16ArrayConstructor]
 	['tga', TGA, Uint8Array],
 	['psd', PSD, Uint8Array],
 	['tiff', TIFF, Uint8Array],
+	['dds', DDS, Uint8Array],
 ];
 
 (async () => {
@@ -96,6 +97,16 @@ const lossless: [string, Format, Uint8ArrayConstructor | Uint16ArrayConstructor]
 	for (let layer = 0; layer < layered.depth!; layer++)
 		await same(layered.layers[layer], tiff.getLayer(layer)!, 'RGBA', Uint8Array);
 	console.log(`ok   tiff pages`);
+
+	// a DDS keeps a cube's faces, a volume's slices and an array's layers
+	const faces = [images.rgb, images.rgba, images.grey, images.smooth, images.indexed, images.gradient];
+	for (const layers of [new Layers(faces, 'cube'), new Layers(faces.slice(0, 3), '3d'), new Layers(faces.slice(2, 5))]) {
+		const dds = DDS.load(await DDS.save(layers));
+		assert.equal(dds.type, layers.type);
+		for (let layer = 0; layer < layers.depth!; layer++)
+			await same(layers.layers[layer], {getPixels: options => dds.getPixels({...options, layer})}, 'RGBA', Uint8Array);
+		console.log(`ok   dds ${layers.type}`);
+	}
 
 	// GIF keeps up to 256 colours exactly; with more, the median cut must stay near them
 	for (const [name, img] of Object.entries(images)) {
