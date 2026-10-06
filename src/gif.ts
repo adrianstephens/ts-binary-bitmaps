@@ -4,7 +4,8 @@ import {Image, Options, Result} from './common';
 const u8 = bin.UINT8;
 const u16 = bin.UINT16_LE;
 
-const Pixel24Array	= bin.typedArray.BitFields({ b: 8, g: 8, r: 8 } as const);
+// a colour table entry: r, g, b in that order
+const RGB24Array	= bin.typedArray.BitFields({ r: 8, g: 8, b: 8 } as const);
 
 //-----------------------------------------------------------------------------
 // GIF
@@ -105,7 +106,7 @@ const GIFImage = {
 		localColorTableFlag:	1,
 	} as const),
 
-	localPalette: 	bin.Optional(s => s.obj.packed.localColorTableFlag, bin.Buffer(s => 1 << (s.obj.packed.localColorTableSize + 1), Pixel24Array)),
+	localPalette: 	bin.Optional(s => s.obj.packed.localColorTableFlag, bin.Buffer(s => 1 << (s.obj.packed.localColorTableSize + 1), RGB24Array)),
 	lzwMinCodeSize:	u8,
 	indices:		bin.as(GIFSubBlocks, (lzwData: Uint8Array, s) => {
 		const {width, height, packed, lzwMinCodeSize } = s.obj as any;
@@ -191,7 +192,7 @@ const GIFSpec = {
 	} as const),
 	bgColorIndex:	u8,
 	pixelAspect:	u8,
-	globalPalette:	bin.Optional(s => s.obj.packed.globalColorTableFlag, bin.Buffer(s => 1 << (s.obj.packed.globalColorTableSize + 1), Pixel24Array)),
+	globalPalette:	bin.Optional(s => s.obj.packed.globalColorTableFlag, bin.Buffer(s => 1 << (s.obj.packed.globalColorTableSize + 1), RGB24Array)),
 
 	blocks:		bin.RemainingArray({
 		token: bin.as(u8, bin.EnumV(GIFBlockType)), _: bin.Switch('token', {
@@ -202,7 +203,7 @@ const GIFSpec = {
 };
 
 class GIFFrame extends Image {
-	constructor(img: bin.ReadType<typeof GIFImage>, public delay: number, globalPalette: bin.typedArray.TypedArray<bin.typedArray.TypedElement<typeof Pixel24Array>>) {
+	constructor(img: bin.ReadType<typeof GIFImage>, public delay: number, globalPalette: bin.typedArray.TypedArray<bin.typedArray.TypedElement<typeof RGB24Array>>) {
 		const {width, height} = img;
 		super('2d', width, height, {
 			I: {
