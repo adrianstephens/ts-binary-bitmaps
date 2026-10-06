@@ -203,7 +203,7 @@ const GIFSpec = {
 };
 
 class GIFFrame extends Image {
-	constructor(img: bin.ReadType<typeof GIFImage>, public delay: number, globalPalette: bin.typedArray.TypedArray<bin.typedArray.TypedElement<typeof RGB24Array>>) {
+	constructor(img: bin.ReadType<typeof GIFImage>, public delay: number, transparent: number | undefined, globalPalette: bin.typedArray.TypedArray<bin.typedArray.TypedElement<typeof RGB24Array>>) {
 		const {width, height} = img;
 		super('2d', width, height, {
 			I: {
@@ -211,6 +211,8 @@ class GIFFrame extends Image {
 				getPixels: async (options) => img.indices
 			}
 		});
+		if (transparent !== undefined)
+			this.planes.A = {width, height, getPixels: async () => img.indices.map(i => i === transparent ? 0 : 255)};
 
 		const palette = img.localPalette ?? globalPalette;
 		this.unpalette = i => {
@@ -226,14 +228,19 @@ export class GIF extends Image {
 		const {width, height}		= gif;
 		const frames: GIFFrame[]	= [];
 
+		// a control extension's transparent index is for the image after it; its delay is kept for later ones too
 		let delay = 0;
+		let transparent: number | undefined;
 		for (const b of gif.blocks) {
 			if (b.token === GIFBlockType.extension) {
-				if (b.label === GIFExtensionType.control)
-					delay = b.data.delay;
+				if (b.label === GIFExtensionType.control) {
+					delay		= b.data.delay;
+					transparent	= b.data.packed.has_transparent ? b.data.transparent : undefined;
+				}
 
 			} else if (b.token === GIFBlockType.image) {
-				frames.push(new GIFFrame(b, delay, gif.globalPalette!));
+				frames.push(new GIFFrame(b, delay, transparent, gif.globalPalette!));
+				transparent = undefined;
 			}
 		}
 
@@ -245,10 +252,7 @@ export class GIF extends Image {
 			this.frames = frames;
 		}
 
-		this.unpalette = i => {
-			const col = gif.globalPalette![i];
-			return [col.r, col.g, col.b];
-		};
+		this.unpalette = frames[0].unpalette;
 	}
 
 	getLayer(layer: string | number): Image | undefined {
