@@ -378,11 +378,11 @@ export async function getPixels(image: Image, options: Options, unpalette?: (col
 export type SavePlane = 'I' | 'Y' | 'YA' | 'RGB' | 'RGBA';
 
 // An image as a format stores it: palette indices with their palette, or interleaved grey or colour samples
-export interface Saveable<P extends SavePlane = SavePlane> {
+export interface Saveable<P extends SavePlane = SavePlane, A = Uint8Array> {
 	plane:		P;
 	width:		number;
 	height:		number;
-	pixels:		Uint8Array | Uint16Array;
+	pixels:		A;
 	palette?:	[number, number, number][];
 }
 
@@ -397,7 +397,9 @@ const FALLBACK: Record<SavePlane, SavePlane[]> = {
 
 // `layer` of an image as the first of `planes` that holds it as it is (indices with its palette, grey, colour, either with
 // alpha), else as the nearest a format can store; 16-bit samples when `deep` and the image has more than 8 bits of them
-export async function saveable<P extends SavePlane>(image: Image, planes: P[], {layer = 0, deep = false} = {}): Promise<Saveable<P>> {
+export async function saveable<P extends SavePlane>(image: Image, planes: P[], options: {layer?: number, deep: true}): Promise<Saveable<P, Uint8Array | Uint16Array>>;
+export async function saveable<P extends SavePlane>(image: Image, planes: P[], options?: {layer?: number}): Promise<Saveable<P>>;
+export async function saveable<P extends SavePlane>(image: Image, planes: P[], {layer = 0, deep = false} = {}): Promise<Saveable<P, Uint8Array | Uint16Array>> {
 	const source	= image.depth && image.getLayer(layer) || image;
 	const options	= source === image && image.depth ? {layer} : {};
 	const names		= Object.keys(source.planes);
@@ -438,4 +440,9 @@ export function runLength(src: Uint8Array, size: number, width: number, repeat: 
 		}
 	}
 	return Uint8Array.from(out);
+}
+
+// PackBits, as TIFF and PSD have it: a run's header is its length negated
+export function packBits(src: Uint8Array, width = src.length) {
+	return runLength(src, 1, width, n => 257 - n);
 }

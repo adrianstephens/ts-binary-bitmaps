@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import {Image, PlaneName, PNG, TGA} from '../dist/index';
+import {Image, PlaneName, PNG, PSD, TGA} from '../dist/index';
 
 const W = 37, H = 23;
 
@@ -41,6 +41,7 @@ interface Format {
 const lossless: [string, Format, Uint8ArrayConstructor | Uint16ArrayConstructor][] = [
 	['png', PNG, Uint16Array],
 	['tga', TGA, Uint8Array],
+	['psd', PSD, Uint8Array],
 ];
 
 (async () => {

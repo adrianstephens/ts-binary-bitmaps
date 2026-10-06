@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, Result, PlaneName, getPixels} from './common';
+import {Image, Options, Result, PlaneName, getPixels, saveable, packBits} from './common';
 
 const u8 = bin.UINT8;
 const u16 = bin.UINT16_BE;
@@ -249,6 +249,16 @@ const PSDPixels = bin.Switch(bin.as(u16, bin.EnumString(PSDCompression)), {
 	},
 });
 
+// Merged image data as Photoshop writes it: a table of the coded rows' lengths, then each channel's rows PackBits coded
+function rleImageData(channels: Uint8Array[], width: number): Uint8Array {
+	const rows	= channels.flatMap(c => Array.from({length: c.length / width}, (_, y) => packBits(c.subarray(y * width, (y + 1) * width))));
+	const s		= new bin.growingStream();
+	s.write(u16, PSDCompression.RLE);
+	s.write(bin.Buffer(rows.length, bin.typedArray.Uint16be), new bin.typedArray.Uint16be(rows.map(r => r.length)));
+	rows.forEach(r => s.write_view(r));
+	return s.terminate();
+}
+
 const PSDLayerRecord = {
 	top:			i32,
 	left:			i32,
@@ -391,5 +401,25 @@ export class PSD extends Image {
 
 	static async load(data: Uint8Array): Promise<PSD> {
 		return new PSD(bin.read(new bin.stream(data), PSDSpec));
+	}
+
+	// A flattened PSD (no layers) of the image as it is: its palette indices, grey or colour, with alpha if it has any
+	static async save(image: Image): Promise<Uint8Array> {
+		const {plane, width, height, pixels, palette} = await saveable(image, ['I', 'Y', 'YA', 'RGB', 'RGBA']);
+		const channels	= pixels.length / (width * height);
+		const table		= (k: number) => Uint8Array.from({length: 256}, (_, i) => palette?.[i]?.[k] ?? 0);
+		const s = new bin.growingStream();
+		bin.write(s, PSDSpec, {
+			version:			1,
+			reserved:			new Uint8Array(6),
+			channels, height, width,
+			depth:				8,
+			colorMode:			plane === 'I' ? 'Indexed' : plane === 'Y' || plane === 'YA' ? 'Grayscale' : 'RGB',
+			colorModeData:		palette && {r: table(0), g: table(1), b: table(2)},
+			imageResources:		[],
+			layerAndMaskInfo:	undefined,
+			body:				rleImageData(Array.from({length: channels}, (_, c) => pixels.filter((_, i) => i % channels === c)), width),
+		});
+		return s.terminate();
 	}
 }
