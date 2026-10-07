@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, Result, PlaneName, to255, clamp8, greyToRgb, putRgb, labToRgb, cmykToRgb, convertInterleaved, convertPlanes, fillChannel, getPixels, saveable, lzwEncode, type Samples} from './common';
+import {Image, Options, Result, PlaneName, to255, clamp8, greyToRgb, putRgb, labToRgb, cmykToRgb, convertInterleaved, convertPlanes, fillChannel, getPixels, saveable, lzwEncode, lzwDecode, rleDecode, type Samples} from './common';
 import { JPEG } from './jpeg';
 
 const u8 = bin.UINT8;
@@ -193,82 +193,12 @@ const TIFFSpec = {
 // decompression
 //-----------------------------------------------------------------------------
 
-function decodePackBits(src: Uint8Array, expectedBytes: number): Uint8Array {
-	const out = new Uint8Array(expectedBytes);
-	let i = 0, j = 0;
-	while (i < src.length && j < expectedBytes) {
-		const n = src[i++];
-		if (n <= 127) {
-			const count = n + 1;
-			out.set(src.subarray(i, i + count), j);
-			i += count;
-			j += count;
-		} else if (n !== 128) {
-			const count = 257 - n;
-			out.fill(src[i++], j, j + count);
-			j += count;
-		}
-	}
-	return out;
-}
-
-function decodeLZW(src: Uint8Array, expectedBytes: number): Uint8Array {
-	const ClearCode = 256, EOICode = 257;
-	const table: Uint8Array[] = [];
-
-	const reset = () => {
-		table.length = 0;
-		for (let i = 0; i < 256; i++)
-			table.push(new Uint8Array([i]));
-		table.push(new Uint8Array(0)); // ClearCode placeholder
-		table.push(new Uint8Array(0)); // EOICode placeholder
-	};
-	reset();
-
-	const out = new Uint8Array(expectedBytes);
-	let dst = 0, bitPos = 0, codeSize = 9, prev = -1;
-
-	const readCode = (): number => {
-		const byteIdx = bitPos >> 3;
-		const bitIdx  = bitPos & 7;
-		// TIFF LZW is MSB-first
-		const val = ((src[byteIdx] << 16) | (src[byteIdx + 1] << 8) | src[byteIdx + 2]) >>> (24 - bitIdx - codeSize);
-		bitPos += codeSize;
-		return val & ((1 << codeSize) - 1);
-	};
-
-	while (bitPos < src.length * 8) {
-		const code = readCode();
-		if (code === EOICode)
-			break;
-
-		if (code === ClearCode) {
-			reset();
-			codeSize = 9;
-			prev = -1;
-
-		} else {
-			const entry = code < table.length ? table[code] : (prev >= 0 ? new Uint8Array([...table[prev], table[prev][0]]) : new Uint8Array());
-			out.set(entry, dst);
-			dst += entry.length;
-
-			if (prev >= 0)
-				table.push(new Uint8Array([...table[prev], entry[0]]));
-
-			prev = code;
-			if (table.length + 1 >= (1 << codeSize) && codeSize < 12)
-				codeSize++;
-		}
-	}
-	return out;
-}
-
 function chunkGetter(data: Uint8Array, tags: Tags): (bitsPerPixel: number, plane: number) => Promise<Uint8Array> {
 	let decompress: (data: Uint8Array, expectedBytes: number) => Promise<Uint8Array>;
 	switch (tags.Compression) {
 		case TIFFCompression.None: 			decompress = async data => data; break;
-		case TIFFCompression.PackBits:		decompress = async (data, expectedBytes) => decodePackBits(data, expectedBytes); break;
-		case TIFFCompression.LZW:			decompress = async (data, expectedBytes) => decodeLZW(data, expectedBytes); break;
+		case TIFFCompression.PackBits:		decompress = async (data, expectedBytes) => rleDecode(data, 1, expectedBytes, b => b < 128 ? -(b + 1) : b > 128 ? 257 - b : 0); break;
+		case TIFFCompression.LZW:			decompress = async (data, expectedBytes) => lzwDecode(data, 8, true, expectedBytes); break;
 		case TIFFCompression.Deflate:		decompress = async data => bin.decompress('deflate-raw')(data); break;
 		case TIFFCompression.AdobeDeflate:	decompress = async data => bin.decompress('deflate-raw')(data); break;
 		case TIFFCompression.JPEG: {

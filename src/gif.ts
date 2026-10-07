@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, Result, saveable, lzwEncode} from './common';
+import {Image, Options, Result, saveable, lzwEncode, lzwDecode} from './common';
 
 const u8 = bin.UINT8;
 const u16 = bin.UINT16_LE;
@@ -10,83 +10,6 @@ const RGB24Array	= bin.typedArray.BitFields({ r: 8, g: 8, b: 8 } as const);
 //-----------------------------------------------------------------------------
 // GIF
 //-----------------------------------------------------------------------------
-
-function decompressGIFLZW(minCodeSize: number, data: Uint8Array, out: Uint8Array) {
-	const clear		= 1 << minCodeSize;
-	const end		= clear + 1;
-	const prefix	= new Int32Array(4096);
-	const suffix	= new Uint8Array(4096);
-	const stack		= new Uint8Array(4096);
-
-	const reset = () => {
-		for (let i = 0; i < clear; i++) {
-			prefix[i] = -1;
-			suffix[i] = i;
-		}
-		return {next: end + 1, codeSize: minCodeSize + 1};
-	};
-
-	let {next, codeSize} = reset();
-	let bit = 0;
-	let length = 0;
-	let prev = -1;
-	let first = 0;
-
-	const push = (value: number) => {
-		if (length >= out.length) {
-			const grown = new Uint8Array(out.length << 1);
-			grown.set(out);
-			out = grown;
-		}
-		out[length++] = value;
-	};
-
-	const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-
-	while (bit + codeSize <= data.length * 8) {
-		const code = bin.bit.getUint(dv, bit, codeSize, true);
-		bit += codeSize;
-
-		if (code === clear) {
-			({next, codeSize} = reset());
-			prev = -1;
-			continue;
-		}
-		if (code === end)
-			break;
-
-		let cur = code;
-		let top = 0;
-
-		if (cur >= next) {
-			if (prev < 0)
-				throw new Error('Invalid GIF LZW stream');
-			stack[top++] = first;
-			cur = prev;
-		}
-
-		while (cur >= clear) {
-			stack[top++] = suffix[cur];
-			cur = prefix[cur];
-		}
-
-		first = suffix[cur];
-		stack[top++] = first;
-		while (top)
-			push(stack[--top]);
-
-		if (prev >= 0 && next < 4096) {
-			prefix[next] = prev;
-			suffix[next] = first;
-			next++;
-			if (next === 1 << codeSize && codeSize < 12)
-				codeSize++;
-		}
-		prev = code;
-	}
-
-	return length;
-}
 
 // Data sub-blocks, each led by its size and ended by an empty one, read as one buffer. Written as full as they go, after
 // a first block of `header(s)` bytes: an extension's fixed part, which decoders expect in a block of its own
@@ -131,10 +54,9 @@ const GIFImage = {
 	indices:		bin.as(GIFSubBlocks(), {
 		to: (lzwData: Uint8Array, s) => {
 			const {width, height, packed, lzwMinCodeSize } = s.obj as any;
-			const indices 	= new Uint8Array(width * height);
-			const len		= decompressGIFLZW(lzwMinCodeSize, lzwData, indices);
-			if (len !== width * height)
-				throw new Error(`Invalid GIF LZW output length ${len}, expected ${width * height}`);
+			const indices 	= lzwDecode(lzwData, lzwMinCodeSize, false, width * height);
+			if (indices.length !== width * height)
+				throw new Error(`Invalid GIF LZW output length ${indices.length}, expected ${width * height}`);
 
 			if (packed.interlaceFlag) {
 				const out = new Uint8Array(width * height);

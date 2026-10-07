@@ -196,10 +196,34 @@ export class Image {
 		}
 		return toArray(await getPixels(this, options, this.unpalette), options.array);
 	}
-	getLayer(_layer: string | number): Image| undefined {
+	getLayer(_layer: string | number): LayerImage | undefined {
 		return undefined;
 	}
 };
+
+// A layer's mask: it hides the layer where it is dark. Its pixels (one 8-bit channel, from getPixels) cover the rectangle
+// given, which need not be the layer's; outside it the mask has `defaultColor`.
+export interface LayerMask {
+	left:			number;		// of its top left pixel, on the canvas
+	top:			number;
+	width:			number;
+	height:			number;
+	defaultColor:	number;		// 0..255, outside its rectangle
+	disabled:		boolean;	// it is there, but not applied
+	inverted:		boolean;
+	getPixels(): Promise<ArrayLike<number>>;	// width x height of them, the first row on top
+}
+
+export class LayerImage extends Image {
+	mask?:		LayerMask;
+	name?:		string;
+	left?:		number;		// of its top left pixel, on the canvas (default 0)
+	top?:		number;
+	opacity?:	number;		// 0..1 (default 1)
+	visible?:	boolean;	// (default true)
+	blendMode?:	string;		// a four character PSD blend mode key: 'norm' for normal (the default)
+	clipped?:	boolean;	// it is clipped to the layer below it (or to the one that layer is clipped to): shown only where that is
+}
 
 function upsamplePlane(result: Result, width: number, height: number): ArrayLike<number> {
 	if (result.width === width && result.height === height)
@@ -426,9 +450,29 @@ export async function saveable<P extends SavePlane>(image: Image, planes: P[], {
 	return {plane, width, height, pixels: pixels instanceof Uint16Array && pixels.some(v => v % 257) ? pixels : Uint8Array.from(pixels, v => Math.round(v * 255 / max))};
 }
 
+// The inverse of runLength: `count(b)` is the n of a run of n repeats of one `size`-byte element, minus the n of a
+// stretch of n elements, or 0 for no element; `length` is the elements expected. Stops at the end of `src`
+export function rleDecode(src: Uint8Array, size: number, length: number, count: (b: number) => number): Uint8Array {
+	const out = new Uint8Array(length * size);
+	let i = 0, j = 0;
+	while (i < src.length && j < out.length) {
+		const n = count(src[i++]);
+		if (n > 0) {
+			for (let k = 0; k < n; k++, j += size)
+				out.set(src.subarray(i, i + size), j);
+			i += size;
+		} else {
+			out.set(src.subarray(i, i - n * size), j);
+			i -= n * size;
+			j -= n * size;
+		}
+	}
+	return out.subarray(0, j);
+}
+
 // Run-length coding of `src`'s `size`-byte elements a row of `width` at a time, each run of a repeated element and each
 // stretch of others led by a byte: `repeat(n)` for a run of n, n - 1 for a stretch of n (both at most 128)
-export function runLength(src: Uint8Array, size: number, width: number, repeat: (n: number) => number): Uint8Array {
+export function rleEncode(src: Uint8Array, size: number, width: number, repeat: (n: number) => number): Uint8Array {
 	const out: number[] = [];
 	const same = (i: number, j: number) => src.subarray(i * size, (i + 1) * size).every((v, k) => v === src[j * size + k]);
 	for (let row = 0; row < src.length / size; row += width) {
@@ -449,11 +493,6 @@ export function runLength(src: Uint8Array, size: number, width: number, repeat: 
 		}
 	}
 	return Uint8Array.from(out);
-}
-
-// PackBits, as TIFF and PSD have it: a run's header is its length negated
-export function packBits(src: Uint8Array, width = src.length) {
-	return runLength(src, 1, width, n => 257 - n);
 }
 
 // LZW of `bits`-bit symbols with a clear code first and whenever the table fills, as GIF has it (codes packed from the
@@ -509,4 +548,69 @@ export function lzwEncode(data: ArrayLike<number>, bits: number, tiff = false): 
 	if (accBits)
 		out.push(tiff ? (acc << (8 - accBits)) & 255 : acc);
 	return Uint8Array.from(out);
+}
+
+// The inverse of lzwEncode, `size` being the expected output length (the buffer grows if it is exceeded)
+export function lzwDecode(data: Uint8Array, bits: number, tiff = false, size = data.length << 2): Uint8Array {
+	const clear	= 1 << bits, eoi = clear + 1, early = tiff ? 1 : 0;
+	const prefix	= new Int32Array(4096);
+	const suffix	= new Uint8Array(4096);
+	const stack		= new Uint8Array(4096);
+	let out			= new Uint8Array(size);
+	let length = 0, codeSize = bits + 1, next = eoi + 1, prev = -1, first = 0, acc = 0, accBits = 0, pos = 0;
+
+	for (let i = 0; i < clear; i++)
+		suffix[i] = i;
+
+	const read = () => {
+		for (; accBits < codeSize && pos < data.length; accBits += 8)
+			acc = tiff ? (acc << 8) | data[pos++] : acc | data[pos++] << accBits;
+		if (accBits < codeSize)
+			return -1;
+		accBits -= codeSize;
+		const code = tiff ? (acc >>> accBits) & ((1 << codeSize) - 1) : acc & ((1 << codeSize) - 1);
+		if (tiff)
+			acc &= (1 << accBits) - 1;
+		else
+			acc >>>= codeSize;
+		return code;
+	};
+
+	for (let code; (code = read()) !== eoi && code >= 0;) {
+		if (code === clear) {
+			codeSize = bits + 1;
+			next = eoi + 1;
+			prev = -1;
+			continue;
+		}
+		let cur = code, top = 0;
+		if (cur >= next) {
+			if (prev < 0)
+				throw new Error('Invalid LZW stream');
+			stack[top++] = first;
+			cur = prev;
+		}
+		while (cur >= clear) {
+			stack[top++] = suffix[cur];
+			cur = prefix[cur];
+		}
+		stack[top++] = first = suffix[cur];
+
+		if (length + top > out.length) {
+			const grown = new Uint8Array(Math.max(out.length << 1, length + top));
+			grown.set(out);
+			out = grown;
+		}
+		while (top)
+			out[length++] = stack[--top];
+
+		if (prev >= 0 && next < 4096) {
+			prefix[next]	= prev;
+			suffix[next++]	= first;
+			if (next + early >= 1 << codeSize && codeSize < 12)
+				codeSize++;
+		}
+		prev = code;
+	}
+	return out.subarray(0, length);
 }

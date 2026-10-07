@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, Result, PlaneName, getPixels, saveable, packBits} from './common';
+import {Image, LayerImage, Options, Result, PlaneName, getPixels, saveable, sampleMax, rleEncode, rleDecode} from './common';
 
 const u8 = bin.UINT8;
 const u16 = bin.UINT16_BE;
@@ -177,34 +177,6 @@ function readCompressed(spec: bin.Type) {
 	};
 }
 
-const rle = {
-	to: (data: Int8Array, s: bin.interop._stream) => {
-		const expectedLength = s.obj.obj.obj.width;// * s.obj.obj.obj.height;
-		const out = new Uint8Array(expectedLength);
-		let d = 0;
-
-		for (let i = 0; i < data.length && d < expectedLength;) {
-			const n = (data[i++] << 24) >> 24; // signed byte
-			if (n >= 0) {
-				const count = n + 1;
-				out.set(data.subarray(i, i + count), d);
-				i += count;
-				d += count;
-			} else if (n !== -128) {
-				const count = 1 - n;
-				out.fill(data[i++], d, d + count);
-				d += count;
-			}
-		}
-
-		if (d !== expectedLength)
-			throw new Error(`PackBits decoded length mismatch: expected ${expectedLength}, got ${d}`);
-
-		return out;
-	},
-	from: (value: Uint8Array) => value as any as Int8Array
-};
-
 const prediction = {
 	to: (data: bin.typedArray.TypedArray<number>, s: bin.interop._stream) => {
 		const width = s.obj.width;
@@ -226,16 +198,32 @@ const prediction = {
 	from: (value: bin.typedArray.TypedArray<number>) => value
 };
 
+// PackBits rows, each as long as the width, as the data of a channel: the byte count of every row, then the rows
+const RLERows: bin.TypeT<Uint8Array> = {
+	get: s => {
+		const {width, height} = s.obj.obj;
+		const lengths = bin.Buffer(height, bin.typedArray.Uint16be).get(s);
+		return bin.typedArray.concatenate(Array.from(lengths, length => {
+			const row = rleDecode(bin.Buffer(length).get(s), 1, width, b => b < 128 ? -(b + 1) : b > 128 ? 257 - b : 0);
+			if (row.length !== width)
+				throw new Error(`PackBits decoded length mismatch: expected ${width}, got ${row.length}`);
+			return row;
+		}));
+	},
+	put: (s, v) => {
+		const {width, height} = s.obj.obj;
+		const rows = Array.from({length: height}, (_, y) => rleEncode(v.subarray(y * width, (y + 1) * width), 1, width, n => 257 - n));
+		bin.Buffer(height, bin.typedArray.Uint16be).put(s, new bin.typedArray.Uint16be(rows.map(r => r.length)));
+		rows.forEach(r => s.write_view(r));
+	},
+};
+
 const PSDPixels = bin.Switch(bin.as(u16, bin.EnumString(PSDCompression)), {
 	Raw: {
 		channelData: bin.FuncType(s => bin.Buffer(s => s.obj.obj.width * s.obj.obj.height,  bin.typedArray.Uint(s.obj.obj.depth)))
 	},
 	RLE: {
-		scanlineLengths: bin.Buffer(s => s.obj.obj.height, bin.typedArray.Uint16be),
-		channelData: bin.as(bin.Array(s => s.obj.obj.height,
-			bin.as(bin.Buffer(s=>
-				s.obj.obj.scanlineLengths[s.obj.length], Int8Array), rle)
-		), bin.typedArray.concatenate)
+		channelData: RLERows
 	},
 	Zip: {
 		channelData: bin.as(bin.Remainder, readCompressed(
@@ -247,15 +235,14 @@ const PSDPixels = bin.Switch(bin.as(u16, bin.EnumString(PSDCompression)), {
 			bin.as(bin.FuncType(s => bin.Buffer(s => s.obj.obj.width * s.obj.obj.height,  bin.typedArray.Uint(s.obj.obj.depth))), prediction)
 		))
 	},
-});
+}, (value: any) => (value.compression ?? "RLE") as keyof typeof PSDCompression);
 
-// Merged image data as Photoshop writes it: a table of the coded rows' lengths, then each channel's rows PackBits coded
-function rleImageData(channels: Uint8Array[], width: number): Uint8Array {
-	const rows	= channels.flatMap(c => Array.from({length: c.length / width}, (_, y) => packBits(c.subarray(y * width, (y + 1) * width))));
-	const s		= new bin.growingStream();
-	s.write(u16, PSDCompression.RLE);
-	s.write(bin.Buffer(rows.length, bin.typedArray.Uint16be), new bin.typedArray.Uint16be(rows.map(r => r.length)));
-	rows.forEach(r => s.write_view(r));
+// rows of 8-bit samples, a channel after another, as the data of a channel (or of the merged image) with its compression
+function codePixels(channelData: Uint8Array, width: number, height: number) {
+	const s = new bin.growingStream();
+	s.obj = {width, height, depth: 8};
+	// no rows (an empty layer) have nothing to code
+	bin.write(s, PSDPixels, {compression: channelData.length ? 'RLE' : 'Raw', channelData});
 	return s.terminate();
 }
 
@@ -277,7 +264,7 @@ const PSDLayerRecord = {
 	extraData:		bin.Size(u32, {
 		layerMaskData:			bin.Buffer(u32, Uint8Array),
 		layerBlendingRanges:	bin.Buffer(u32, Uint8Array),
-		name: 					bin.String(u8, 'latin1', true),
+		name: 					bin.String(u8, 'latin1'),	// a Pascal string: no terminator, which the padding that follows is not
 		additionalLayerInfo:	bin.Aligned(4, bin.Remainder),
 	}),
 };
@@ -301,7 +288,12 @@ const PSDSpec = {
 	layerAndMaskInfo: 		bin.Size(u32, {
 		layerInfo:			bin.Size(u32, {
 			layers:		bin.Array(bin.as(i16, v => Math.abs(v)), PSDLayerRecord),
-			imageData:	bin.Remainder,
+			// every layer's channels, one after another; the layer information is an even number of bytes, so on writing
+			// this is padded to make it so (counting from the layer count, where the layer information starts)
+			imageData:	bin.as(bin.Remainder, {
+				to:		data => data,
+				from:	(data, s) => (s.tell() + data.length) & 1 ? bin.typedArray.concatenate([data, new Uint8Array(1)]) : data,
+			}),
 		}, true),
 		globalLayerMaskInfo:	bin.Size(u32, {
 			overlayColorSpace:	u16,
@@ -323,26 +315,90 @@ const PSDMaskNames = [
 	'clippingPath',		//-5,
 ] as const;
 
-class LayerImage extends Image {
+
+// what a layer record's mask data starts with: where the mask is, what it is outside there, and how it is applied
+const PSDLayerMask = {
+	top:			i32,
+	left:			i32,
+	bottom:			i32,
+	right:			i32,
+	defaultColor:	u8,
+	flags:			u8,		// 1: its position is relative to the layer, 2: disabled, 4: inverted
+};
+
+// and as it is written: the shorter form, with two bytes to make it a multiple of four
+const PSDLayerMaskWrite = {...PSDLayerMask, padding: bin.Buffer(2)};
+
+class PSDLayerImage extends LayerImage {
+
 	constructor(layer: bin.ReadType<typeof PSDLayerRecord>, imageData: Uint8Array, psd: PSD) {
 		const width		= layer.right - layer.left;
 		const height	= layer.bottom - layer.top;
 		const depth		= psd.psd.depth;
 		super('2d', width, height);
 
+		this.name		= layer.extraData.name;
+		this.left		= layer.left;
+		this.top		= layer.top;
+		this.opacity	= layer.opacity / 255;
+		this.visible	= !(layer.flags & 2);
+		this.blendMode	= layer.blendMode;
+		this.clipped	= layer.clipping !== 0;
+
+		// the layer mask: its pixels have the size of its own rectangle, not the layer's
+		let maskWidth = 0, maskHeight = 0;
+		let maskPixels: ArrayLike<number> | undefined;
+		const data = layer.extraData.layerMaskData;
+		if (data.length >= 18) {
+			const m = new bin.stream(data).read(PSDLayerMask);
+			const relative	= m.flags & 1 ? 1 : 0;
+			maskWidth		= Math.max(0, m.right - m.left);
+			maskHeight		= Math.max(0, m.bottom - m.top);
+			this.mask = {
+				left:			m.left + (relative ? layer.left : 0),
+				top:			m.top + (relative ? layer.top : 0),
+				width:			maskWidth,
+				height:			maskHeight,
+				defaultColor:	m.defaultColor,
+				disabled:		!!(m.flags & 2),
+				inverted:		!!(m.flags & 4),
+				getPixels:		async () => maskPixels ?? new Uint8Array(0),
+			};
+		}
+
 		const planeNames = Object.keys(psd.planes) as PlaneName[];
 		let offset = 0;
 		for (const channel of layer.channelInfo) {
-			const pixels	= new bin.stream(imageData.subarray(offset, offset + channel.length)).read(PSDPixels, {width, height, depth});
-			this.planes[channel.id < 0 ? PSDMaskNames[channel.id + 1] as PlaneName : planeNames[channel.id]] = {
-				width, height,
+			// the other masks (of vectors, or the real one) are not read; nor is a mask with nothing in its rectangle
+			if (channel.id < -2 || channel.id === -2 && !(maskWidth && maskHeight)) {
+				offset += channel.length;
+				continue;
+			}
+			const w = channel.id === -2 ? maskWidth : width, h = channel.id === -2 ? maskHeight : height;
+			const pixels	= new bin.stream(imageData.subarray(offset, offset + channel.length)).read(PSDPixels, {width: w, height: h, depth});
+			if (channel.id === -2) {
+				maskPixels = pixels.channelData;
+				offset += channel.length;
+				continue;
+			}
+			this.planes[channel.id < 0 ? PSDMaskNames[-channel.id - 1] as PlaneName : planeNames[channel.id]] = {
+				width: w, height: h,
 				getPixels: async _options => pixels.channelData
 			};
 			offset += channel.length;
 		}
 	}
 	async getPixels(options: Options): Promise<Result> {
-		return getPixels(this, options);
+		const result = await getPixels(this, options);
+		// the colour channels are the layer's own; its transparency is a channel of its own, which RGBA takes alpha from
+		const mask = this.planes[PSDMaskNames[0] as PlaneName];
+		if (mask && options.plane === 'RGBA') {
+			const alpha = await mask.getPixels!(options);
+			const scale = sampleMax(result.pixels) / sampleMax(alpha);
+			for (let i = 0; i < alpha.length; i++)
+				result.pixels[i * 4 + 3] = alpha[i] * scale;
+		}
+		return result;
 	}
 };
 
@@ -375,7 +431,7 @@ export class PSD extends Image {
 				for (const channel of i.channelInfo)
 					offset += channel.length;
 				if (i.extraData.name === layer)
-					return new LayerImage(i, layerInfo.imageData.subarray(offset), this);
+					return new PSDLayerImage(i, layerInfo.imageData.subarray(offset), this);
 			}
 		} else if (layer >= 0 && layer < layers.length) {
 			for (let i = 0; i < layer; i++) {
@@ -383,7 +439,7 @@ export class PSD extends Image {
 					offset += channel.length;
 			}
 
-			return new LayerImage(layers[layer], layerInfo.imageData.subarray(offset), this);
+			return new PSDLayerImage(layers[layer], layerInfo.imageData.subarray(offset), this);
 		}
 		return undefined;
 	}
@@ -403,9 +459,69 @@ export class PSD extends Image {
 		return new PSD(bin.read(new bin.stream(data), PSDSpec));
 	}
 
-	// A flattened PSD (no layers) of the image as it is: its palette indices, grey or colour, with alpha if it has any
+	// A PSD of the image as it is: its palette indices, grey or colour, with alpha if it has any. If it has layers (see
+	// Image.getLayer, and LayerInfo for how each is placed and shown) they are written too, and the image is then the
+	// merged picture of them.
 	static async save(image: Image): Promise<Uint8Array> {
-		const {plane, width, height, pixels, palette} = await saveable(image, ['I', 'Y', 'YA', 'RGB', 'RGBA']);
+		// The layer information of an image's layers (its getLayer(0), getLayer(1)... until there are none), bottom first
+		const records: bin.ReadType<typeof PSDLayerRecord>[] = [];
+		const data: Uint8Array[] = [];
+		for (let index = 0, layer; (layer = image.getLayer(index)); index++) {
+			const rgba = (await layer.getPixels({plane: 'RGBA', array: Uint8Array})).pixels;
+
+			const {width, height} = layer;
+			const channels	= [-1, 0, 1, 2].map(id => {
+				const plane = new Uint8Array(width * height);
+				for (let i = 0, c = id < 0 ? 3 : id; i < plane.length; i++)
+					plane[i] = rgba[i * 4 + c];
+				return {id, data: codePixels(plane, width, height)};
+			});
+
+			// its mask, which is a channel of its own, the size of the mask's rectangle
+			const mask = layer.mask;
+			let layerMaskData = new Uint8Array(0);
+			if (mask) {
+				const pixels = mask.width && mask.height ? await mask.getPixels() : undefined;
+				channels.push({id: -2, data: codePixels(pixels ? Uint8Array.from(pixels) : new Uint8Array(0), pixels ? mask.width : 0, pixels ? mask.height : 0)});
+
+				const s = new bin.growingStream();
+				bin.write(s, PSDLayerMaskWrite, {
+					top:			mask.top,
+					left:			mask.left,
+					bottom:			mask.top + (pixels ? mask.height : 0),
+					right:			mask.left + (pixels ? mask.width : 0),
+					defaultColor:	mask.defaultColor,
+					flags:			(mask.disabled ? 2 : 0) | (mask.inverted ? 4 : 0),
+					padding:		new Uint8Array(2),
+				});
+				layerMaskData = s.terminate();
+			}
+
+			const top = layer.top ?? 0, left = layer.left ?? 0;
+			records.push({
+				top, left,
+				bottom:			top + height,
+				right:			left + width,
+				channelInfo:	channels.map(c => ({id: c.id, length: c.data.length})),
+				blendSig:		'8BIM',
+				blendMode:		(layer.blendMode ?? 'norm').padEnd(4).slice(0, 4),
+				opacity:		Math.round(Math.max(0, Math.min(1, layer.opacity ?? 1)) * 255),
+				clipping:		layer.clipped ? 1 : 0,
+				flags:			8 | (layer.visible === false ? 2 : 0),	// bit 3: pixel data irrelevant to appearance (as Photoshop writes it); bit 1: hidden
+				filler:			0,
+				extraData: {
+					layerMaskData,
+					layerBlendingRanges:	new Uint8Array(0),
+					name:					layer.name ?? `Layer ${index + 1}`,
+					additionalLayerInfo:	new Uint8Array(0),
+				},
+			});
+			data.push(...channels.map(c => c.data));
+		}
+
+		const layerInfo = records.length ? {layers: records, imageData: bin.typedArray.concatenate(data)} : undefined;
+
+		const {plane, width, height, pixels, palette} = await saveable(image, layerInfo ? ['RGB', 'RGBA'] : ['I', 'Y', 'YA', 'RGB', 'RGBA']);
 		const channels	= pixels.length / (width * height);
 		const table		= (k: number) => Uint8Array.from({length: 256}, (_, i) => palette?.[i]?.[k] ?? 0);
 		const s = new bin.growingStream();
@@ -417,8 +533,8 @@ export class PSD extends Image {
 			colorMode:			plane === 'I' ? 'Indexed' : plane === 'Y' || plane === 'YA' ? 'Grayscale' : 'RGB',
 			colorModeData:		palette && {r: table(0), g: table(1), b: table(2)},
 			imageResources:		[],
-			layerAndMaskInfo:	undefined,
-			body:				rleImageData(Array.from({length: channels}, (_, c) => pixels.filter((_, i) => i % channels === c)), width),
+			layerAndMaskInfo:	layerInfo && {layerInfo, globalLayerMaskInfo: undefined},
+			body:				codePixels(bin.typedArray.concatenate(Array.from({length: channels}, (_, c) => Uint8Array.from(pixels.filter((_, i) => i % channels === c)))), width, height * channels),
 		});
 		return s.terminate();
 	}

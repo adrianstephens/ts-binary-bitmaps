@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, putRgb, to255, saveable, runLength} from './common';
+import {Image, putRgb, to255, saveable, rleEncode, rleDecode} from './common';
 
 const u8  = bin.UINT8;
 const u16 = bin.UINT16_LE;
@@ -23,35 +23,15 @@ const BGR15Array	= bin.typedArray.BitFields({ b: to255(5), g: to255(5), r: to255
 const BGR24Array	= bin.typedArray.BitFields({ b: 8, g: 8, r: 8 } as const);
 const BGRA32Array	= bin.typedArray.BitFields({ b: 8, g: 8, r: 8, a: 8 } as const);
 
-function decodeRLE(raw: Uint8Array, bytesPerPixel: number, numPixels: number): Uint8Array {
-	const out = new Uint8Array(numPixels * bytesPerPixel);
-	let src = 0, dst = 0;
-	while (dst < out.length) {
-		const rep = raw[src++];
-		if (rep & 0x80) {
-			const count = (rep & 0x7f) + 1;
-			for (let i = 0; i < count; i++, dst += bytesPerPixel)
-				out.set(raw.subarray(src, src + bytesPerPixel), dst);
-			src += bytesPerPixel;
-		} else {
-			const count = (rep + 1) * bytesPerPixel;
-			out.set(raw.subarray(src, src + count), dst);
-			src += count;
-			dst += count;
-		}
-	}
-	return out;
-}
-
 // the header's fields, from wherever in it a pixel spec sits: grey and colour-mapped pixels are one Switch shallower than true-colour ones
 const header = (s: bin.interop._stream, field: 'width' | 'height') => s.lookupObj<number>(field)!;
 
 function RLEPixels<T>(arrayType: bin.typedArray.TypedArrayConstructor<T>) {
 	const bpp = arrayType.BYTES_PER_ELEMENT!;
 	return {pixels: bin.as(bin.Remainder, {
-		to: (raw: Uint8Array, s) => arrayType.from(decodeRLE(raw, bpp, header(s, 'width') * header(s, 'height'))),
+		to: (raw: Uint8Array, s) => arrayType.from(rleDecode(raw, bpp, header(s, 'width') * header(s, 'height'), b => b & 0x80 ? (b & 0x7f) + 1 : -(b + 1))),
 		// packets kept within a row, as TGA 2.0 asks
-		from: (pixels: bin.typedArray.TypedArray<T>, s) => runLength(new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength), bpp, header(s, 'width'), n => 0x7f + n),
+		from: (pixels: bin.typedArray.TypedArray<T>, s) => rleEncode(new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength), bpp, header(s, 'width'), n => 0x7f + n),
 	})};
 }
 
