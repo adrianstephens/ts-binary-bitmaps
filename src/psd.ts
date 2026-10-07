@@ -36,6 +36,23 @@ const PSDCompression = {
 	ZipPrediction: 	3,
 } as const;
 
+const PSDMaskKinds = {
+	userMask: 0,
+	vectorMask: 1,
+} as const;
+
+const PSDMaskFlags = {
+	disabled: 1 << 0,
+	invert: 1 << 1,
+	realUserMask: 1 << 2,
+} as const;
+
+const PSDDisplayInfoKind = bin.as(u8, bin.EnumString({
+	alpha: 0,
+	visible: 1,
+	spot: 2,
+} as const));
+
 const _PSDChannelIds = {
 	//R:					0,
 	//G:					1,
@@ -139,10 +156,10 @@ const PSDStringResource	= {value: bin.RemainingString('latin1')};
 
 const PSDImageResource = {
 	signature: bin.Expect(bin.Aligned(2, bin.String(4)), '8BIM'),
-	id:		bin.as(u16, bin.EnumV(RESOURCE)),
+	id:		bin.as(u16, bin.EnumString(RESOURCE)),
 	name:	bin.String(u8, 'latin1'),
 	_:	bin.Size(bin.Aligned(2, u32), bin.Switch('id', {
-		[RESOURCE.RESOLUTIONINFO]: {
+		"RESOLUTIONINFO": {
 			hRes:		u32,
 			hResUnit:	u16,
 			widthUnit:	u16,
@@ -150,19 +167,51 @@ const PSDImageResource = {
 			vResUnit:	u16,
 			heightUnit:	u16,
 		},
-
-		[RESOURCE.CAPTION]:				PSDStringResource,
-		[RESOURCE.BACKGROUNDCOLOUR]:	PSDStringResource,
-		[RESOURCE.PRINTFLAGS]:			PSDStringResource,
-		[RESOURCE.GRAYSCALEINGO]:		PSDStringResource,
-		[RESOURCE.HALFTONEINFO]:		PSDStringResource,
-		[RESOURCE.DUOHALFTONEINGO]:		PSDStringResource,
-		[RESOURCE.GRAYSCALETRANSFER]:	PSDStringResource,
-		[RESOURCE.COLOURTRANSFER]:		PSDStringResource,
-		[RESOURCE.DUOTONETRANSFER]:		PSDStringResource,
+		"ALPHANAMES": {
+			names: bin.RemainingArray(bin.String(u8, 'latin1')),
+		},
+		"UNICODEALPHANAMES": {
+			names: bin.RemainingArray(bin.String(u32, 'utf16be', true)),
+		},
+		"ALPHAIDENT": {
+			identifiers: bin.RemainingArray(u32),
+		},
+		"QUICKMASK": {
+			channelId: i16,
+			initiallyEmpty: u8,
+		},
+		"DISPLAYINFO": {
+			records: bin.RemainingArray({
+				colorSpace: u16,
+				colorComponents: bin.Array(4, u16),
+				opacity: u16,
+				kind: PSDDisplayInfoKind,
+				_: u8,
+			}),
+		},
+		"DISPLAYINFO2": {
+			version: u32,
+			records: bin.RemainingArray({
+				colorSpace: u16,
+				colorComponents: bin.Array(4, u16),
+				opacity: u16,
+				kind: PSDDisplayInfoKind,
+			}),
+		},
+		"CAPTION":				PSDStringResource,
+		"BACKGROUNDCOLOUR":		PSDStringResource,
+		"PRINTFLAGS":			PSDStringResource,
+		"GRAYSCALEINGO":		PSDStringResource,
+		"HALFTONEINFO":			PSDStringResource,
+		"DUOHALFTONEINGO":		PSDStringResource,
+		"GRAYSCALETRANSFER":	PSDStringResource,
+		"COLOURTRANSFER":		PSDStringResource,
+		"DUOTONETRANSFER":		PSDStringResource,
 		default: {data: bin.Remainder},
 	})),
 };
+
+type PSDImageResource = bin.ReadType<typeof PSDImageResource>;
 
 function readCompressed(spec: bin.Type) {
 	return {
@@ -418,6 +467,32 @@ export class PSD extends Image {
 			this.unpalette = i => [this.psd.colorModeData!.r[i], this.psd.colorModeData!.g[i], this.psd.colorModeData!.b[i]];
 	}
 
+	private resource<K extends PSDImageResource['id']>(id: K) {
+		return this.psd.imageResources.find((r): r is Extract<PSDImageResource, {id: K}> => r.id === id);
+	}
+
+	getCompositeChannelInfo(channel: number) {
+		if (channel < 0 || channel >= this.psd.channels)
+			return;
+
+		const planeNames = PSDPlanes[this.psd.colorMode];
+		if (channel < planeNames.length)
+			return {kind: 'color', name: planeNames[channel]};
+
+		const extraIndex	= channel - planeNames.length;
+		const quickMask		= this.resource('QUICKMASK');
+		const isQuickMask	= quickMask?.channelId === extraIndex || quickMask?.channelId === channel;
+		const display		= (this.resource('DISPLAYINFO2') ?? this.resource('DISPLAYINFO'))?.records?.[extraIndex];
+
+		return {
+			kind:				isQuickMask ? 'quickMask' : display?.kind ?? 'extra',
+			name:				(this.resource('UNICODEALPHANAMES') ??  this.resource('ALPHANAMES'))?.names?.[extraIndex],
+			alphaIdentifier:	this.resource('ALPHAIDENT')?.identifiers?.[extraIndex],
+			displayInfo:		display,
+			quickMask:			isQuickMask ? quickMask : undefined,
+		};
+	}
+
 	getLayer(layer: number|string) {
 		const layerInfo = this.psd.layerAndMaskInfo?.layerInfo;
 		if (!layerInfo)
@@ -451,6 +526,11 @@ export class PSD extends Image {
 			if (!layer)
 				throw new Error(`Layer ${options.layer} not found`);
 			image = layer;
+		} else {
+			const comp = Array.from({length: this.psd.channels}, (_, channel) => this.getCompositeChannelInfo(channel));
+			console.log('Composite channels:', comp);
+
+
 		}
 		return getPixels(image, options, this.unpalette);
 	}
@@ -539,3 +619,5 @@ export class PSD extends Image {
 		return s.terminate();
 	}
 }
+
+export type PSDCompositeChannelInfo = NonNullable<ReturnType<PSD['getCompositeChannelInfo']>>;

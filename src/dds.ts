@@ -195,6 +195,27 @@ const r16g16		= bin.typedArray.BitFields({ r: 16, g: 16 } as const);
 const r4g4			= bin.typedArray.BitFields({ r: 4,	g: 4 } as const);
 const g4r4			= bin.typedArray.BitFields({ g: 4,	r: 4 } as const);
 
+const {float16, float32} = bin;
+const floatTo8 = (x: number) => !Number.isFinite(x) ? 255 : x <= 0 ? 0 : x >= 1 ? 255 : (x * 255 + 0.5) | 0;
+
+const floatArrayTypes = {
+	R32G32B32A32:	bin.typedArray.BitFields({ r: float32, g: float32, b: float32, a: float32 } as const),
+	R32G32B32:		bin.typedArray.BitFields({ r: float32, g: float32, b: float32 } as const),
+	R16G16B16A16:	bin.typedArray.BitFields({ r: float16, g: float16, b: float16, a: float16 } as const),
+	R32G32:			bin.typedArray.BitFields({ r: float32, g: float32 } as const),
+	R16G16:			bin.typedArray.BitFields({ r: float16, g: float16 } as const),
+	R32:			bin.typedArray.BitFields(float32),
+	R16:			bin.typedArray.BitFields(float16),
+};
+
+function splitDxgiFormat(dxgiFormat: keyof typeof DXGI_FORMAT) {
+	for (const suffix of ['_UNORM_SRGB', '_TYPELESS', '_SHAREDEXP', '_FLOAT', '_UNORM', '_SNORM', '_UINT', '_SINT', '_UF16', '_SF16']) {
+		if (dxgiFormat.endsWith(suffix))
+			return {layoutName: dxgiFormat.slice(0, -suffix.length), type: suffix.slice(1)};
+	}
+	return {layoutName: dxgiFormat, type: ''};
+}
+
 const BC1BlockPixels = bin.bitfields.Chain(BC1, {
 	to(block) {
 		const alt		= block.color0 <= block.color1;
@@ -329,6 +350,7 @@ const FourCCs: Record<string, keyof typeof DXGI_FORMAT> = {
 	RXGB: 'BC5_UNORM', // common normal-map variant
 	'BC4 ': 'BC4_UNORM',
 	'BC5 ': 'BC5_UNORM',
+	't\0\0\0': 'R32G32B32A32_FLOAT', // float32 RGBA (test/debug format)
 };
 
 const DDSFlags = {
@@ -569,7 +591,7 @@ function copyPlane<T>(src: ArrayLike<T>, width: number, height: number, srcStrid
 }
 
 export class DDS extends Image {
-	depth:		number;
+	depth:	 number;
 
 	constructor(dds: bin.ReadType<typeof DDSSpec>, plane: PlaneName, public mips: bin.typedArray.TypedArray<any>[]) {
 		const {width, height, caps2} = dds.header;
@@ -687,7 +709,7 @@ export class DDS extends Image {
 		let arrayType: bin.typedArray.TypedArrayConstructor<any> | undefined;
 
 		if (dxgiFormat) {
-			const [layoutName, _type] = dxgiFormat.split('_');
+			const {layoutName, type} = splitDxgiFormat(dxgiFormat);
 			const layout = LayoutInfo[layoutName];
 			if (!layout)
 				throw new Error(`Unsupported DXGI format ${dxgiFormat}`);
@@ -698,6 +720,8 @@ export class DDS extends Image {
 				arrayType	= layout.array;
 				plane		= layout.plane;
 				block		= layoutName.startsWith('BC') ? 2 : 0;
+				if (type === 'FLOAT')
+					arrayType = (floatArrayTypes as any)[layoutName] ?? arrayType;
 			}
 
 		} else {
