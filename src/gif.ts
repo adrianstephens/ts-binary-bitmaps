@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, Result, saveable, lzwEncode, lzwDecode} from './common';
+import {Image, Options, Result, saveable, lzwEncode, lzwDecode} from './common.js';
 
 const u8 = bin.UINT8;
 const u16 = bin.UINT16_LE;

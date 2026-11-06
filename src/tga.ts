@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, putRgb, to255, saveable, rleEncode, rleDecode} from './common';
+import {Image, putRgb, to255, saveable, rleEncode, rleDecode} from './common.js';
 
 const u8  = bin.UINT8;
 const u16 = bin.UINT16_LE;

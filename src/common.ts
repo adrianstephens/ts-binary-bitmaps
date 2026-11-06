@@ -4,6 +4,22 @@ import * as bin from '@isopodlabs/binary';
 // helpers
 //-----------------------------------------------------------------------------
 
+export type Cancel	= () => boolean;
+export type Yielder	= () => Promise<void>;
+
+export function Yielder(maxTime = 15, cancel: Cancel = () => false) {
+	let last = Date.now();
+	const setImmediate = (globalThis as {setImmediate?: (f: () => void) => unknown}).setImmediate ?? (f => setTimeout(f, 0));
+	return async () => {
+		if (Date.now() - last > maxTime) {
+			if (cancel())
+				throw new Error('cancelled');
+			await new Promise<void>(resolve => setImmediate(resolve));
+			last = Date.now();
+		}
+	};
+}
+
 export function clamp8(x: number) {
 	return x < 0 ? 0 : x > 255 ? 255 : x;
 }
@@ -42,6 +58,17 @@ export function samplesLike(like: ArrayLike<number>, length: number): Samples {
 // a sample of `value` in an array of `max`'s type: rounded into an integer one, kept as it is in a float one
 function toSample(value: number, max: number) {
 	return max === 1 ? value : Math.min(max, Math.max(0, Math.round(value)));
+}
+
+function copyRect(destWidth: number, destHeight: number, pixels: Samples, left: number, top: number, width: number, height: number, nplanes: number) {
+	const out	= new (pixels.constructor as new(n: number) => typeof pixels)(destWidth * destHeight * nplanes);
+	const x0	= Math.max(0, left), x1 = Math.min(destWidth, left + width);
+	const y0	= Math.max(0, top), y1 = Math.min(destHeight, top + height);
+	if (x1 > x0) {
+		for (let y = y0; y < y1; y++)
+			out.set(pixels.subarray(((y - top) * width + x0 - left) * nplanes, ((y - top) * width + x1 - left) * nplanes), (y * destWidth + x0) * nplanes);
+	}
+	return out;
 }
 
 // A result in the array the options asked for, its samples rescaled if it came in another: every format can then be
@@ -157,7 +184,7 @@ export interface Result {
 	plane:	PlaneName;
 	width:	number;
 	height: number;
-	pixels: bin.typedArray.TypedArray<number>;
+	pixels: Samples;
 }
 
 export interface Plane {
@@ -165,7 +192,7 @@ export interface Plane {
 	height:	number;
 	depth?:	number;
 	mips?:	number;
-	getPixels?(options: Options): Promise<bin.typedArray.TypedArray<number>>;
+	getPixels?(options: Options): Promise<Samples>;
 }
 
 export class Image {
@@ -202,20 +229,24 @@ export class Image {
 };
 
 // A layer's mask: it hides the layer where it is dark. Its pixels (one 8-bit channel, from getPixels) cover the rectangle
-// given, which need not be the layer's; outside it the mask has `defaultColor`.
+// given, which need not be the layer's; outside it the mask has `default`.
 export interface LayerMask {
 	left:			number;		// of its top left pixel, on the canvas
 	top:			number;
 	width:			number;
 	height:			number;
-	defaultColor:	number;		// 0..255, outside its rectangle
+	default:		number;		// 0..255, outside its rectangle
 	disabled:		boolean;	// it is there, but not applied
 	inverted:		boolean;
-	getPixels(): Promise<ArrayLike<number>>;	// width x height of them, the first row on top
+	density?:		number;		// 0..255: how much it hides of what it hides (255, all of it, if not given)
+	feather?:		number;		// how soft its edges are, in pixels (none if not given)
+	getPixels(): Promise<Samples>;	// width x height of them, the first row on top
 }
 
 export class LayerImage extends Image {
 	mask?:		LayerMask;
+	vectorMaskDensity?:	number;		// 0..255, as a mask's: for the vector mask, which (if a PSD's) is in its blocks
+	vectorMaskFeather?:	number;
 	name?:		string;
 	left?:		number;		// of its top left pixel, on the canvas (default 0)
 	top?:		number;
@@ -239,7 +270,7 @@ function upsamplePlane(result: Result, width: number, height: number): ArrayLike
 	return out;
 }
 
-type Converter = (out: Samples, j: number, ...args: number[])=>void;
+type Converter = (out: Samples, j: number, ...args: number[]) => void;
 
 export async function convertInterleaved(outName: PlaneName, plane: Plane, outBpp: number, options: Options, converter: Converter) {
 	const width		= plane.width, height = plane.height;
@@ -266,7 +297,7 @@ export async function convertPlanes(outName: PlaneName, planes: Plane[], width: 
 	return {plane: outName, width, height, pixels: outPixels};
 }
 
-export async function fillChannel(result: Result, bpp: number, alpha: bin.typedArray.TypedArray<number> | number, chan: number) {
+export async function fillChannel(result: Result, bpp: number, alpha: Samples | number, chan: number) {
 	if (typeof alpha === 'number') {
 		const max = sampleMax(result.pixels);
 		for (let j = chan; j < result.pixels.length; j += bpp)
@@ -434,20 +465,32 @@ export function ownPlane(image: Image, layer = 0): SavePlane {
 
 // `layer` of an image as the first of `planes` that holds it as it is (indices with its palette, grey, colour, either with
 // alpha), else as the nearest a format can store; 16-bit samples when `deep` and the image has more than 8 bits of them
-export async function saveable<P extends SavePlane>(image: Image, planes: P[], options: {layer?: number, deep: true}): Promise<Saveable<P, Uint8Array | Uint16Array>>;
-export async function saveable<P extends SavePlane>(image: Image, planes: P[], options?: {layer?: number}): Promise<Saveable<P>>;
-export async function saveable<P extends SavePlane>(image: Image, planes: P[], {layer = 0, deep = false} = {}): Promise<Saveable<P, Uint8Array | Uint16Array>> {
+export async function saveable<P extends SavePlane>(image: Image, planes: P[], options: {layer?: number, deep: true, canvas?: boolean}): Promise<Saveable<P, Uint8Array | Uint16Array>>;
+export async function saveable<P extends SavePlane>(image: Image, planes: P[], options?: {layer?: number, canvas?: boolean}): Promise<Saveable<P>>;
+export async function saveable<P extends SavePlane>(image: Image, planes: P[], {layer = 0, deep = false, canvas = false} = {}): Promise<Saveable<P, Uint8Array | Uint16Array>> {
 	const source	= layerOf(image, layer);
 	const options	= source === image && image.depth ? {layer} : {};
 	const own		= ownPlane(image, layer);
 	const plane		= [own, ...FALLBACK[own]].find((p): p is P => planes.some(q => q === p))!;
-	const {width, height, pixels} = await source.getPixels({...options, plane, array: deep ? Uint16Array : Uint8Array});
+	let {width, height, pixels} = await source.getPixels({...options, plane, array: deep ? Uint16Array : Uint8Array});
+
+	// with `canvas`, a layer smaller than, offset on, or overhanging the image is placed on a canvas of the image's size:
+	// padded with zeros (transparent where there is alpha) and cropped
+	const {left = 0, top = 0} = source as LayerImage;
+	if (canvas && source !== image && (width !== image.width || height !== image.height || left || top)) {
+		pixels	= copyRect(image.width, image.height, pixels, left, top, width, height, plane === 'RGBA' ? 4 : plane === 'RGB' ? 3 : plane === 'YA' ? 2 : 1);
+		width	= image.width;
+		height	= image.height;
+	}
 
 	if (plane === 'I')
 		return {plane, width, height, pixels: Uint8Array.from(pixels), palette: Array.from({length: pixels.reduce((a, b) => Math.max(a, b), 0) + 1}, (_, i) => source.unpalette!(i))};
 
 	const max = sampleMax(pixels);
-	return {plane, width, height, pixels: pixels instanceof Uint16Array && pixels.some(v => v % 257) ? pixels : Uint8Array.from(pixels, v => Math.round(v * 255 / max))};
+	if (pixels instanceof Uint16Array && pixels.some(v => v % 257))
+		return {plane, width, height, pixels};
+	// (samples that are bytes already, as most are, are only copied)
+	return {plane, width, height, pixels: max === 255 && pixels instanceof Uint8Array ? pixels.slice() : Uint8Array.from(pixels, v => Math.round(v * 255 / max))};
 }
 
 // The inverse of runLength: `count(b)` is the n of a run of n repeats of one `size`-byte element, minus the n of a
@@ -457,7 +500,10 @@ export function rleDecode(src: Uint8Array, size: number, length: number, count: 
 	let i = 0, j = 0;
 	while (i < src.length && j < out.length) {
 		const n = count(src[i++]);
-		if (n > 0) {
+		if (n > 0 && size === 1) {
+			out.fill(src[i++], j, Math.min(out.length, j + n));
+			j += n;
+		} else if (n > 0) {
 			for (let k = 0; k < n; k++, j += size)
 				out.set(src.subarray(i, i + size), j);
 			i += size;
@@ -473,9 +519,20 @@ export function rleDecode(src: Uint8Array, size: number, length: number, count: 
 // Run-length coding of `src`'s `size`-byte elements a row of `width` at a time, each run of a repeated element and each
 // stretch of others led by a byte: `repeat(n)` for a run of n, n - 1 for a stretch of n (both at most 128)
 export function rleEncode(src: Uint8Array, size: number, width: number, repeat: (n: number) => number): Uint8Array {
-	const out: number[] = [];
-	const same = (i: number, j: number) => src.subarray(i * size, (i + 1) * size).every((v, k) => v === src[j * size + k]);
-	for (let row = 0; row < src.length / size; row += width) {
+	const count = src.length / size;
+	// (worst case: every pixel a run of its own, or a literal run of its own)
+	const out = new Uint8Array(src.length + count + 8);
+	let o = 0;
+	// whether pixel j is the same as pixel i
+	const same = size === 1
+		? (i: number, j: number) => src[i] === src[j]
+		: (i: number, j: number) => {
+			for (let k = 0, a = i * size, b = j * size; k < size; k++)
+				if (src[a + k] !== src[b + k])
+					return false;
+			return true;
+		};
+	for (let row = 0; row < count; row += width) {
 		const end = row + width;
 		for (let i = row; i < end;) {
 			let run = 1;
@@ -483,16 +540,20 @@ export function rleEncode(src: Uint8Array, size: number, width: number, repeat: 
 				run++;
 			const start = i;
 			if (run > 1) {
-				out.push(repeat(run), ...src.subarray(i * size, (i + 1) * size));
+				out[o++] = repeat(run);
+				out.set(src.subarray(i * size, (i + 1) * size), o);
+				o += size;
 				i += run;
 			} else {
 				while (i < end && i - start < 128 && !(i + 1 < end && same(i, i + 1)))
 					i++;
-				out.push(i - start - 1, ...src.subarray(start * size, i * size));
+				out[o++] = i - start - 1;
+				out.set(src.subarray(start * size, i * size), o);
+				o += (i - start) * size;
 			}
 		}
 	}
-	return Uint8Array.from(out);
+	return out.slice(0, o);
 }
 
 // LZW of `bits`-bit symbols with a clear code first and whenever the table fills, as GIF has it (codes packed from the

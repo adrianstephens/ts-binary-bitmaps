@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import {Image, PlaneName, Type, DDS, GIF, JPEG, PNG, PSD, TGA, TIFF} from '../dist/index';
+import {Image, PlaneName, Type, DDS, GIF, JPEG, PNG, PSD, TGA, TIFF, WebP} from '../dist/index';
 
 const W = 37, H = 23;
 
@@ -83,6 +83,7 @@ const lossless: [string, Format, Uint8ArrayConstructor | Uint16ArrayConstructor]
 	['psd', PSD, Uint8Array],
 	['tiff', TIFF, Uint8Array],
 	['dds', DDS, Uint8Array],
+	['webp', WebP, Uint8Array],
 ];
 
 (async () => {
@@ -121,6 +122,11 @@ const lossless: [string, Format, Uint8ArrayConstructor | Uint16ArrayConstructor]
 	for (let layer = 0; layer < layered.depth!; layer++)
 		await same(layered.layers[layer], gif.getLayer(layer)!, 'RGBA', Uint8Array);
 	console.log(`ok   gif frames`);
+
+	const webp = WebP.load(await WebP.save(layered));
+	for (let layer = 0; layer < layered.depth!; layer++)
+		await same(layered.layers[layer], webp.getLayer(layer)!, 'RGBA', Uint8Array);
+	console.log(`ok   webp frames`);
 
 	// JPEG at its best (quality 100, chroma not subsampled) comes within rounding of every image; at its default
 	// (quality 90, chroma halved) close to one whose colour changes smoothly

@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, PlaneName, clamp8, saveable} from './common';
+import {Image, PlaneName, clamp8, saveable} from './common.js';
 
 const u8 = bin.UINT8;
 const u16be = bin.UINT16_BE;
@@ -31,7 +31,7 @@ const JPEGMarker = {
 } as const;
 
 const DQTTable = {
-	packed:	bin.Merge(bin.BitFields({id: 4, size: 4} as const)),
+	packed:	bin.Merge(bin.BitFields({id: 4, size: 4})),
 	values:	bin.Optional(s => s.obj.size,
 		bin.Buffer(64, bin.typedArray.Uint16be),
 		bin.Buffer(64, Uint8Array)
@@ -39,14 +39,20 @@ const DQTTable = {
 };
 
 class HuffTable extends bin.Class({
-	packed:	bin.Merge(bin.BitFields({id: 4, cls: 4} as const)),
+	packed:	bin.Merge(bin.BitFields({id: 4, cls: 4})),
 	counts:	bin.Buffer(16),
 	values:	bin.Buffer(s => s.obj.counts.reduce((a: number, b: number) => a + b, 0)),
 }) {
 	table: number[][] = [];
+	codes?:	Map<number, {code: number, length: number}>;
 
-	constructor(s: bin.stream) {
-		super(s);
+	constructor(s: bin.stream | {id: number, cls: number, freq: number[]}) {
+		if (s instanceof bin._stream) {
+			super(s);
+		} else {
+			const {counts, values} = makeHuffman(s.freq);
+			super({id: s.id, cls: s.cls, counts: Uint8Array.from(counts.slice(1, 17)), values: Uint8Array.from(values)});
+		}
 
 		for (let len = 0, code = 0, k = 0; len < 16; len++) {
 			const table = [];
@@ -68,15 +74,21 @@ class HuffTable extends bin.Class({
 		throw new Error('Invalid JPEG Huffman code');
 	};
 
+	lookup(symbol: number) {
+		if (!this.codes) {
+			this.codes		= new Map<number, {code: number, length: number}>();
+			for (let length = 1, code = 0, k = 0; length <= 16; length++, code <<= 1) {
+				for (let i = 0; i < this.counts[length - 1]; i++)
+					this.codes.set(this.values[k++], {code: code++, length});
+			}
+		}
+		return this.codes.get(symbol);
+	}
 }
-
-//-----------------------------------------------------------------------------
-// frame
-//-----------------------------------------------------------------------------
 
 class FrameComponent extends bin.Class({
 	id: 		u8,
-	sampling:	bin.Merge(bin.BitFields({v: 4, h: 4} as const)),
+	sampling:	bin.Merge(bin.BitFields({v: 4, h: 4})),
 	qtableId:	u8,
 }) {
 	n:		number;
@@ -86,26 +98,6 @@ class FrameComponent extends bin.Class({
 		super(s);
 		this.n	= this.h * this.v;
 	}
-/*
-	sampler(mi: number, maxH: number, maxV: number) {
-		const blocks = this.blocks.subarray(mi * this.n << 6);
-		const h = this.h;
-		const v = this.v;
-
-		return (y: number) => {
-			const sy = ((y * v) / maxV) | 0;
-			const by = sy >> 3;
-			const py = sy & 7;
-			const blocksx = blocks.subarray(((by * h) << 6) + (py << 3));
-			return (x: number) => {
-				const sx = ((x * h) / maxH) | 0;
-				const bx = sx >> 3;
-				const px = sx & 7;
-				return blocksx[(bx << 6) + px];
-			};
-		};
-	}
-		*/
 }
 
 class SOF extends bin.Class(JPGblock({
@@ -114,8 +106,8 @@ class SOF extends bin.Class(JPGblock({
 	width:		u16be,
 	components: bin.Array(u8, FrameComponent)
 })) {
-	get maxH()	{ return this.components.reduce((a, c) => Math.max(a, c.v), 1); }
-	get maxV()	{ return this.components.reduce((a, c) => Math.max(a, c.h), 1); }
+	get maxH()	{ return this.components.reduce((a, c) => Math.max(a, c.h), 1); }
+	get maxV()	{ return this.components.reduce((a, c) => Math.max(a, c.v), 1); }
 	get mcus()	{ return Math.ceil(this.width / (this.maxH * 8)) * Math.ceil(this.height / (this.maxV * 8)); }
 
 	constructor(s: bin.stream) {
@@ -125,6 +117,76 @@ class SOF extends bin.Class(JPGblock({
 			c.blocks	= new Uint8Array(mcus * c.n * 64);
 	}
 
+};
+
+class SOS extends bin.Class(JPGblock({
+	components: bin.Array(u8, {
+		id:		u8,
+		tables: bin.Merge(bin.BitFields({ac: 4, dc: 4})),
+	}),
+	specStart:	u8,
+	specEnd:	u8,
+	approx:		u8,
+})) {
+	constructor(s: bin.stream) {
+		super(s);
+
+		let restartInterval = 0;
+		let sof;
+		const dqtMap	= new Map<number, ArrayLike<number>>();
+		const dcMap		= new Map<number, HuffTable>();
+		const acMap		= new Map<number, HuffTable>();
+
+		const segments	= s.obj.obj as bin.ReadType<typeof JPEGSegment>[];
+		for (const seg of segments) {
+			switch (seg.marker) {
+				case JPEGMarker.SOF0:
+				case JPEGMarker.SOF2:
+					sof = seg;
+					break;
+
+				case JPEGMarker.DQT:
+					for (const t of seg.array)
+						dqtMap.set(t.id, t.values);
+					break;
+
+				case JPEGMarker.DHT:
+					for (const t of seg.array) {
+						if (t.cls)
+							acMap.set(t.id, t);
+						else
+							dcMap.set(t.id, t);
+					}
+					break;
+
+				case JPEGMarker.DRI:
+					restartInterval = seg.dri;
+					break;
+			}
+		}
+		if (!sof)
+			throw new Error('JPEG missing SOF');
+
+		const scanTables = new Map<number, {dc: number, ac: number}>();
+		for (const c of this.components)
+			scanTables.set(c.id, c);
+
+		const components = sof.components.map(c => {
+			const sc = scanTables.get(c.id);
+			if (!sc)
+				throw new Error(`JPEG missing SOS component ${c.id}`);
+
+			const q		= dqtMap.get(c.qtableId);
+			const dc	= dcMap.get(sc.dc);
+			const ac	= acMap.get(sc.ac);
+			if (!q || !dc || !ac)
+				throw new Error('JPEG missing DQT/DHT table');
+
+			return {n: c.n, q, dc, ac, pred: 0, blocks: c.blocks};
+		});
+
+		decodeScan(components, s.remainder(), sof.mcus, restartInterval);
+	}
 };
 
 //-----------------------------------------------------------------------------
@@ -155,10 +217,8 @@ function idctBlock(coeff: Int32Array, out: Uint8Array) {
 	for (let y = 0; y < 8; y++) {
 		for (let x = 0; x < 8; x++) {
 			let sum = 0;
-			for (let u = 0; u < 8; u++) {
-				const cu = u === 0 ? 0.7071067811865476 : 1;
-				sum += cu * coeff[(y << 3) + u] * cosTable[(u << 3) + x];
-			}
+			for (let u = 0; u < 8; u++)
+				sum += (u ? 1 : Math.SQRT1_2) * coeff[(y << 3) + u] * cosTable[(u << 3) + x];
 			tmp[(y << 3) + x] = sum * 0.5;
 		}
 	}
@@ -166,11 +226,30 @@ function idctBlock(coeff: Int32Array, out: Uint8Array) {
 	for (let x = 0; x < 8; x++) {
 		for (let y = 0; y < 8; y++) {
 			let sum = 0;
-			for (let v = 0; v < 8; v++) {
-				const cv = v === 0 ? 0.7071067811865476 : 1;
-				sum += cv * tmp[(v << 3) + x] * cosTable[(v << 3) + y];
-			}
+			for (let v = 0; v < 8; v++)
+				sum += (v ? 1 : Math.SQRT1_2) * tmp[(v << 3) + x] * cosTable[(v << 3) + y];
 			out[(y << 3) + x] = clamp8((sum * 0.5 + 128 + 0.5) | 0);
+		}
+	}
+}
+
+// The forward DCT of a block of level-shifted samples, the inverse of idctBlock: coefficients in natural order
+function fdctBlock(samples: Float64Array, out: Float64Array) {
+	const tmp = new Float64Array(64);
+	for (let y = 0; y < 8; y++) {
+		for (let u = 0; u < 8; u++) {
+			let sum = 0;
+			for (let x = 0; x < 8; x++)
+				sum += samples[(y << 3) + x] * cosTable[(u << 3) + x];
+			tmp[(y << 3) + u] = sum * 0.5 * (u ? 1 : Math.SQRT1_2);
+		}
+	}
+	for (let u = 0; u < 8; u++) {
+		for (let v = 0; v < 8; v++) {
+			let sum = 0;
+			for (let y = 0; y < 8; y++)
+				sum += tmp[(y << 3) + u] * cosTable[(v << 3) + y];
+			out[(v << 3) + u] = sum * 0.5 * (v ? 1 : Math.SQRT1_2);
 		}
 	}
 }
@@ -272,146 +351,9 @@ function decodeScan(components: DecodeComponent[], scan: Uint8Array, mcus: numbe
 	}
 }
 
-class SOS extends bin.Class(JPGblock({
-	components: bin.Array(u8, {
-		id:		u8,
-		tables: bin.Merge(bin.BitFields({ac: 4, dc: 4} as const)),
-	}),
-	specStart:	u8,
-	specEnd:	u8,
-	approx:		u8,
-})) {
-	constructor(s: bin.stream) {
-		super(s);
-
-		let restartInterval = 0;
-		let sof;
-		const dqtMap	= new Map<number, ArrayLike<number>>();
-		const dcMap		= new Map<number, HuffTable>();
-		const acMap		= new Map<number, HuffTable>();
-
-		const segments	= s.obj.obj as bin.ReadType<typeof JPEGSegment>[];
-		for (const seg of segments) {
-			switch (seg.marker) {
-				case JPEGMarker.SOF0:
-				case JPEGMarker.SOF2:
-					sof = seg;
-					break;
-
-				case JPEGMarker.DQT:
-					for (const t of seg.array)
-						dqtMap.set(t.id, t.values);
-					break;
-
-				case JPEGMarker.DHT:
-					for (const t of seg.array) {
-						if (t.cls)
-							acMap.set(t.id, t);
-						else
-							dcMap.set(t.id, t);
-					}
-					break;
-
-				case JPEGMarker.DRI:
-					restartInterval = seg.dri;
-					break;
-			}
-		}
-		if (!sof)
-			throw new Error('JPEG missing SOF');
-
-		const scanTables = new Map<number, {dc: number, ac: number}>();
-		for (const c of this.components)
-			scanTables.set(c.id, c);
-
-		const components = sof.components.map(c => {
-			const sc = scanTables.get(c.id);
-			if (!sc)
-				throw new Error(`JPEG missing SOS component ${c.id}`);
-
-			const q		= dqtMap.get(c.qtableId);
-			const dc	= dcMap.get(sc.dc);
-			const ac	= acMap.get(sc.ac);
-			if (!q || !dc || !ac)
-				throw new Error('JPEG missing DQT/DHT table');
-
-			return {n: c.n, q, dc, ac, pred: 0, blocks: c.blocks};
-		});
-
-		decodeScan(components, s.remainder(), sof.mcus, restartInterval);
-	}
-};
-
-//-----------------------------------------------------------------------------
-// parsing
-//-----------------------------------------------------------------------------
-
-function JPGblock<T extends bin.Type>(type: T) {
-	return bin.Size(s => u16be.get(s) - 2, type);
-}
-
-const JPEGSegment = {
-	ff:		bin.Expect(u8, 0xFF),
-	marker: bin.as(u8, bin.EnumV(JPEGMarker)),
-	_:	bin.Switch('marker', {
-		[JPEGMarker.SOI]:	{},
-		[JPEGMarker.EOI]:	{},
-		[JPEGMarker.RST0]:	{}, [JPEGMarker.RST1]: {}, [JPEGMarker.RST2]: {}, [JPEGMarker.RST3]: {}, [JPEGMarker.RST4]: {}, [JPEGMarker.RST5]: {}, [JPEGMarker.RST6]: {}, [JPEGMarker.RST7]: {},
-		[JPEGMarker.DRI]:	JPGblock({dri: u16be}),
-		[JPEGMarker.APP0]:	JPGblock(bin.Remainder),
-		[JPEGMarker.APP1]:	JPGblock(bin.Remainder),
-		[JPEGMarker.COM]:	JPGblock(bin.RemainingString()),
-		[JPEGMarker.DQT]:	JPGblock({array: bin.RemainingArray(DQTTable)}),
-		[JPEGMarker.DHT]:	JPGblock({array: bin.RemainingArray(HuffTable)}),
-		[JPEGMarker.SOF0]:	SOF,
-		[JPEGMarker.SOF2]:	SOF,
-		[JPEGMarker.SOS]:	SOS,
-		default:			JPGblock(bin.Remainder),
-	}),
-};
-
-export type JPEGSegment = bin.ReadType<typeof JPEGSegment>;
-
 //-----------------------------------------------------------------------------
 // encoding
 //-----------------------------------------------------------------------------
-
-// Annex K's example tables, in natural order, which a quality scales
-const LUMINANCE_Q = [
-	16, 11, 10, 16, 24, 40, 51, 61,		12, 12, 14, 19, 26, 58, 60, 55,		14, 13, 16, 24, 40, 57, 69, 56,		14, 17, 22, 29, 51, 87, 80, 62,
-	18, 22, 37, 56, 68, 109, 103, 77,	24, 35, 55, 64, 81, 104, 113, 92,	49, 64, 78, 87, 103, 121, 120, 101,	72, 92, 95, 98, 112, 100, 103, 99,
-];
-const CHROMINANCE_Q = [
-	17, 18, 24, 47, 99, 99, 99, 99,		18, 21, 26, 66, 99, 99, 99, 99,		24, 26, 56, 99, 99, 99, 99, 99,		47, 66, 99, 99, 99, 99, 99, 99,
-	...Array(32).fill(99),
-];
-
-// a table scaled for `quality` (1 to 100) as libjpeg scales it, in the zigzag order DQT stores
-function quantTable(base: number[], quality: number) {
-	const scale = quality < 50 ? 5000 / quality : 200 - quality * 2;
-	return Uint8Array.from(zigzag, i => Math.min(255, Math.max(1, Math.floor((base[i] * scale + 50) / 100))));
-}
-
-// The forward DCT of a block of level-shifted samples, the inverse of idctBlock: coefficients in natural order
-function fdctBlock(samples: Float64Array, out: Float64Array) {
-	const tmp = new Float64Array(64);
-	for (let y = 0; y < 8; y++) {
-		for (let u = 0; u < 8; u++) {
-			let sum = 0;
-			for (let x = 0; x < 8; x++)
-				sum += samples[(y << 3) + x] * cosTable[(u << 3) + x];
-			tmp[(y << 3) + u] = sum * 0.5 * (u ? 1 : Math.SQRT1_2);
-		}
-	}
-	for (let u = 0; u < 8; u++) {
-		for (let v = 0; v < 8; v++) {
-			let sum = 0;
-			for (let y = 0; y < 8; y++)
-				sum += tmp[(y << 3) + u] * cosTable[(v << 3) + y];
-			out[(v << 3) + u] = sum * 0.5 * (v ? 1 : Math.SQRT1_2);
-		}
-	}
-}
 
 interface EncodeComponent {
 	samples:	Float64Array;
@@ -421,6 +363,31 @@ interface EncodeComponent {
 	v:			number;
 	q:			Uint8Array;
 }
+
+
+// Annex K's example tables, in natural order, which a quality scales
+const LUMINANCE_Q = [
+	16, 11, 10, 16, 24, 40, 51, 61,
+	12, 12, 14, 19, 26, 58, 60, 55,
+	14, 13, 16, 24, 40, 57, 69, 56,
+	14, 17, 22, 29, 51, 87, 80, 62,
+	18, 22, 37, 56, 68, 109, 103, 77,
+	24, 35, 55, 64, 81, 104, 113, 92,
+	49, 64, 78, 87, 103, 121, 120, 101,
+	72, 92, 95, 98, 112, 100, 103, 99,
+];
+const CHROMINANCE_Q = [
+	17, 18, 24, 47, 99, 99, 99, 99,
+	18, 21, 26, 66, 99, 99, 99, 99,
+	24, 26, 56, 99, 99, 99, 99, 99,	
+	47, 66, 99, 99, 99, 99, 99, 99,
+	...Array(32).fill(99),
+];
+
+function quantTable(base: number[], scale: number) {
+	return Uint8Array.from(zigzag, i => Math.min(255, Math.max(1, Math.round(base[i] * scale))));
+}
+
 
 // Each component's quantised blocks, coefficients in zigzag order, in the order a scan codes them: an MCU at a time, a
 // component's h x v blocks in each; samples past an edge repeat it
@@ -451,32 +418,30 @@ const extraBits	= (v: number) => v < 0 ? v + (1 << magnitude(v)) - 1 : v;
 
 // Walks the symbols a scan codes `blocks` as, giving each with its table (DC then AC, luminance then chrominance) and
 // the extra bits that follow it
-function codeBlocks(blocks: {component: number, coef: Int16Array}[], emit: (table: number, symbol: number, size: number, bits: number) => void) {
+function codeBlocks(blocks: {component: number, coef: Int16Array}[], emit: (table: number, symbol: number, value: number) => void) {
 	const pred = [0, 0, 0];
 	for (const {component, coef} of blocks) {
 		const dc	= component ? 2 : 0;
 		const diff	= coef[0] - pred[component];
 		pred[component] = coef[0];
-		emit(dc, magnitude(diff), magnitude(diff), extraBits(diff));
+		emit(dc, magnitude(diff), diff);
 		let run = 0;
 		for (let k = 1; k < 64; k++) {
 			if (coef[k]) {
 				for (; run > 15; run -= 16)
-					emit(dc + 1, 0xF0, 0, 0);
-				emit(dc + 1, run << 4 | magnitude(coef[k]), magnitude(coef[k]), extraBits(coef[k]));
+					emit(dc + 1, 0xF0, 0);
+				emit(dc + 1, run << 4 | magnitude(coef[k]), coef[k]);
 				run = 0;
 			} else {
 				run++;
 			}
 		}
 		if (run)
-			emit(dc + 1, 0, 0, 0);
+			emit(dc + 1, 0, 0);
 	}
 }
 
-// The Huffman table for symbols with these frequencies, as Annex K.2 builds it: Huffman's code lengths with one more
-// symbol reserved so no code is all ones, lengths over 16 folded back, then the reserved one dropped
-function huffmanTable(freq: number[]) {
+function makeHuffman(freq: number[]) {
 	const f		= [...freq, 1];
 	const size	= Array<number>(257).fill(0);
 	const next	= Array<number>(257).fill(-1);
@@ -520,17 +485,50 @@ function huffmanTable(freq: number[]) {
 	counts[longest]--;
 
 	const values	= Array.from({length: 32}, (_, n) => size.flatMap((s, sym) => s === n + 1 && sym < 256 ? [sym] : [])).flat();
-	const codes		= new Map<number, {code: number, length: number}>();
-	for (let length = 1, code = 0, k = 0; length <= 16; length++, code <<= 1) {
-		for (let i = 0; i < counts[length]; i++)
-			codes.set(values[k++], {code: code++, length});
-	}
-	return {counts: counts.slice(1, 17), values, codes};
+	return {counts, values};
 }
 
-// a marker segment's bytes: its length counts itself
-const segment = (marker: number, body: ArrayLike<number>) => [0xFF, marker, (body.length + 2) >> 8, (body.length + 2) & 255, ...Array.from(body)];
-const be16 = (v: number) => [v >> 8, v & 255];
+//-----------------------------------------------------------------------------
+// JPEG
+//-----------------------------------------------------------------------------
+
+function JPGblock<T extends bin.Type>(type: T) {
+	return bin.Size((s, len) => {
+		if (len === undefined)
+			return u16be.get(s) - 2;
+		u16be.put(s, Number(len) + 2);
+		return len;
+	}, type);
+}
+
+const JPEGSegment = {
+	ff:		bin.Expect(u8, 0xFF),
+	marker: bin.as(u8, bin.EnumV(JPEGMarker)),
+	_:	bin.Switch('marker', {
+		[JPEGMarker.SOI]:	{},
+		[JPEGMarker.EOI]:	{},
+		[JPEGMarker.RST0]:	{},
+		[JPEGMarker.RST1]:	{},
+		[JPEGMarker.RST2]:	{},
+		[JPEGMarker.RST3]:	{},
+		[JPEGMarker.RST4]:	{},
+		[JPEGMarker.RST5]:	{},
+		[JPEGMarker.RST6]:	{},
+		[JPEGMarker.RST7]:	{},
+		[JPEGMarker.DRI]:	JPGblock({dri: u16be}),
+		[JPEGMarker.APP0]:	JPGblock({data: bin.Remainder}),
+		[JPEGMarker.APP1]:	JPGblock({data: bin.Remainder}),
+		[JPEGMarker.COM]:	JPGblock(bin.RemainingString()),
+		[JPEGMarker.DQT]:	JPGblock({array: bin.RemainingArray(DQTTable)}),
+		[JPEGMarker.DHT]:	JPGblock({array: bin.RemainingArray(HuffTable)}),
+		[JPEGMarker.SOF0]:	SOF,
+		[JPEGMarker.SOF2]:	SOF,
+		[JPEGMarker.SOS]:	SOS,
+		default:			JPGblock(bin.Remainder),
+	}),
+};
+
+export type JPEGSegment = bin.ReadType<typeof JPEGSegment>;
 
 export class JPEG extends Image {
 
@@ -545,7 +543,7 @@ export class JPEG extends Image {
 			const height	= Math.ceil(sof.height * c.v / sof.maxV);
 			this.planes[['Y','Cb','Cr'][c.id - minId] as PlaneName] = {
 				width, height,
-				getPixels: async (options) => {
+				getPixels: async (_options) => {
 					const out = new Uint8Array(width * height);
 					const blockX1 = Math.ceil(width / 8);
 					const blockY1 = Math.ceil(height / 8);
@@ -582,8 +580,16 @@ export class JPEG extends Image {
 	static async save(image: Image, {quality = 90, subsample = true} = {}): Promise<Uint8Array> {
 		const {plane, width, height, pixels} = await saveable(image, ['Y', 'RGB']);
 		const n		= width * height;
-		const lum	= quantTable(LUMINANCE_Q, quality);
-		const chrom	= quantTable(CHROMINANCE_Q, quality);
+		const scale = quality < 50 ? 50 / quality : 2 - quality / 50;
+		const lum	= quantTable(LUMINANCE_Q, scale);
+		const chrom	= quantTable(CHROMINANCE_Q, scale);
+
+		const planeOf = (k: number, i: number) => {
+			const r = pixels[i * 3], g = pixels[i * 3 + 1], b = pixels[i * 3 + 2];
+			return	k === 0 ? 0.299 * r + 0.587 * g + 0.114 * b
+				:	k === 1 ? -0.168736 * r - 0.331264 * g + 0.5 * b + 128
+				:	0.5 * r - 0.418688 * g - 0.081312 * b + 128;
+		};
 		const chroma	= (k: number): EncodeComponent => {
 			if (!subsample)
 				return {width, height, h: 1, v: 1, q: chrom, samples: Float64Array.from({length: n}, (_, i) => planeOf(k, i))};
@@ -593,13 +599,6 @@ export class JPEG extends Image {
 				return (planeOf(k, at(x, y)) + planeOf(k, at(x + 1, y)) + planeOf(k, at(x, y + 1)) + planeOf(k, at(x + 1, y + 1))) / 4;
 			})};
 		};
-		// JPEG's YCbCr (JFIF), from 0 to 255
-		const planeOf = (k: number, i: number) => {
-			const r = pixels[i * 3], g = pixels[i * 3 + 1], b = pixels[i * 3 + 2];
-			return k === 0 ? 0.299 * r + 0.587 * g + 0.114 * b
-				: k === 1 ? -0.168736 * r - 0.331264 * g + 0.5 * b + 128
-				: 0.5 * r - 0.418688 * g - 0.081312 * b + 128;
-		};
 		const components: EncodeComponent[] = plane === 'Y'
 			? [{width, height, h: 1, v: 1, q: lum, samples: Float64Array.from(pixels)}]
 			: [{width, height, h: subsample ? 2 : 1, v: subsample ? 2 : 1, q: lum, samples: Float64Array.from({length: n}, (_, i) => planeOf(0, i))}, chroma(1), chroma(2)];
@@ -608,7 +607,7 @@ export class JPEG extends Image {
 		const blocks	= quantisedBlocks(components, Math.ceil(width / mcu), Math.ceil(height / mcu));
 		const freq		= Array.from({length: components.length > 1 ? 4 : 2}, () => Array<number>(256).fill(0));
 		codeBlocks(blocks, (table, symbol) => freq[table][symbol]++);
-		const tables	= freq.map(huffmanTable);
+		const tables	= freq.map((freq, i) => new HuffTable({id: i >> 1, cls: i & 1, freq}));
 
 		const data: number[] = [];
 		let acc = 0, accBits = 0;
@@ -622,24 +621,27 @@ export class JPEG extends Image {
 			}
 			acc &= (1 << accBits) - 1;
 		};
-		codeBlocks(blocks, (table, symbol, size, bits) => {
-			const {code, length} = tables[table].codes.get(symbol)!;
+
+		codeBlocks(blocks, (table, symbol, value) => {
+			const {code, length} = tables[table].lookup(symbol)!;
 			put(code, length);
-			put(bits, size);
+			put(extraBits(value), magnitude(value));
 		});
+		
 		if (accBits)
 			put((1 << (8 - accBits)) - 1, 8 - accBits);
 
-		const ids = components.map((_, i) => i + 1);
-		return Uint8Array.from([
-			0xFF, JPEGMarker.SOI,
-			...segment(JPEGMarker.APP0, [0x4A, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]),	// JFIF 1.1, no density units
-			...segment(JPEGMarker.DQT, [0, ...lum, ...components.length > 1 ? [1, ...chrom] : []]),
-			...segment(JPEGMarker.SOF0, [8, ...be16(height), ...be16(width), components.length, ...components.flatMap(({h, v}, i) => [ids[i], h << 4 | v, i ? 1 : 0])]),
-			...segment(JPEGMarker.DHT, tables.flatMap(({counts, values}, t) => [(t & 1) << 4 | t >> 1, ...counts, ...values])),
-			...segment(JPEGMarker.SOS, [components.length, ...ids.flatMap((id, i) => [id, i ? 0x11 : 0]), 0, 63, 0]),
-			...data,
-			0xFF, JPEGMarker.EOI,
+		const s			= new bin.growingStream();
+		bin.writen(s, JPEGSegment, [
+			{marker: JPEGMarker.SOI},
+			{marker: JPEGMarker.APP0,	data: Uint8Array.of(0x4A, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0)},	// JFIF 1.1, no density units
+			{marker: JPEGMarker.DQT,	array: [lum, chrom].slice(0, components.length > 1 ? 2 : 1).map((values, id) => ({id, size: 0, values}))},
+			{marker: JPEGMarker.SOF0,	precision: 8, height, width, components: components.map(({h, v}, i) => ({id: i + 1, h, v, qtableId: i ? 1 : 0}))},
+			{marker: JPEGMarker.DHT,	array: tables},
+			{marker: JPEGMarker.SOS,	components: components.map((_, i) => ({id: i + 1, dc: i ? 1 : 0, ac: i ? 1 : 0})), specStart: 0, specEnd: 63, approx: 0},
 		]);
+		bin.write(s, bin.Remainder, Uint8Array.from(data));
+		bin.write(s, JPEGSegment, {marker: JPEGMarker.EOI});
+		return s.terminate();
 	}
 };

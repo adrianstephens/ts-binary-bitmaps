@@ -1,27 +1,25 @@
 {
 	"name": "@isopodlabs/binary_bitmaps",
-	"description": "A package for reading various bitmap file format with TypeScript.",
+	"description": "Readers and writers for bitmap file formats (BMP, PNG, JPEG, GIF, TGA, TIFF, DDS, PSD, WebP) in TypeScript.",
 	"repository": {
 		"type": "git",
 		"url": "git+https://github.com/adrianstephens/ts-binary-bitmaps.git"
 	},
+	"browser": "./esm/browser.js",
 	"exports": {
-		".": "./dist/index.js",
-		"./arch": "./dist/arch.js",
-		"./clr": "./dist/clr.js",
-		"./CompoundDocument": "./dist/CompoundDocument.js",
-		"./elf": "./dist/elf.js",
-		"./mach": "./dist/mach.js",
-		"./pe": "./dist/pe.js",
-		"./tar": "./dist/tar.js",
-		"./zip": "./dist/zip.js"
+		".": {
+			"browser": "./esm/browser.js",
+			"default": "./dist/index.js"
+		},
+		"./browser": "./esm/browser.js"
 	},
 	"files": [
 		"dist/**/*.{js,d.ts}",
+		"esm/**/*.{js,d.ts}",
 		"README.md"
 	],
 	"scripts": {
-		"build": "tsc",
+		"build": "tsc && tsc -b tsconfig.esm.json",
 		"watch": "tsc --watch -p ./",
 		"lint": "eslint \"src/**/*.ts\"",
 		"link": "npm link @isopodlabs/binary",
@@ -35,7 +33,11 @@
 		"png",
 		"bmp",
 		"dds",
-		"gif"
+		"gif",
+		"tga",
+		"tiff",
+		"psd",
+		"webp"
 	],
 	"author": "Adrian Stephens",
 	"license": "MIT",

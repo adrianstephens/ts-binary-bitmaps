@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, to255, putRgb, putRgba} from './common';
+import {Image, Options, to255, putRgb, putRgba} from './common.js';
 
 //-----------------------------------------------------------------------------
 // BMP

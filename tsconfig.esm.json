@@ -1,0 +1,27 @@
+{
+	"compilerOptions": {
+		"composite": true,
+		"target": "esnext",
+		"module": "es2020",
+		"moduleResolution": "bundler",
+		"rewriteRelativeImportExtensions": true,
+		"strict": true,
+		"declaration": true,
+		"stripInternal": true,
+		"skipLibCheck": true,
+		"forceConsistentCasingInFileNames": true,
+		"sourceMap": true,
+		"rootDir": "./src",
+		"outDir": "./esm",
+		"types": []
+	},
+	"include": [
+		"src/**/*.ts"
+	],
+	"exclude": [
+		"src/index.ts"
+	],
+	"references": [
+		{ "path": "../binary/tsconfig.esm.json" }
+	]
+}

@@ -1,6 +1,6 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, Result, PlaneName, to255, clamp8, greyToRgb, putRgb, labToRgb, cmykToRgb, convertInterleaved, convertPlanes, fillChannel, getPixels, saveable, lzwEncode, lzwDecode, rleDecode, type Samples} from './common';
-import { JPEG } from './jpeg';
+import {Image, Options, Result, PlaneName, to255, clamp8, greyToRgb, putRgb, labToRgb, cmykToRgb, convertInterleaved, convertPlanes, fillChannel, getPixels, saveable, lzwEncode, lzwDecode, rleDecode, type Samples} from './common.js';
+import { JPEG } from './jpeg.js';
 
 const u8 = bin.UINT8;
 const u16 = bin.UINT16;

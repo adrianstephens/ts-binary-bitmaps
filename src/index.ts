@@ -1,15 +1,7 @@
 /// <reference types="node" />
 
 import * as zlib from 'zlib';
-export * from './common';
-export {BMP} from './bmp';
-export {PNG} from './png';
-export {JPEG} from './jpeg';
-export {GIF} from './gif';
-export {DDS} from './dds';
-export {PSD} from './psd';
-export {TGA} from './tga';
-export {TIFF} from './tiff';
+export * from './browser.js';
 
 import {configureDecompression, configureCompression} from '@isopodlabs/binary';
 

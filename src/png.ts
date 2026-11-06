@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, PlaneName, Samples, SamplesConstructor, sampleMax, saveable} from './common';
+import {Image, Options, PlaneName, Samples, SamplesConstructor, sampleMax, saveable} from './common.js';
 
 const u8 = bin.UINT8;
 const u16be = bin.UINT16_BE;

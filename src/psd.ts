@@ -1,13 +1,16 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, LayerImage, Options, Result, PlaneName, getPixels, saveable, sampleMax, rleEncode, rleDecode} from './common';
+import {Image, LayerImage, Options, Result, PlaneName, Samples, getPixels, saveable, sampleMax, rleEncode, rleDecode, Yielder, Cancel} from './common.js';
 
-const u8 = bin.UINT8;
-const u16 = bin.UINT16_BE;
-const u32 = bin.UINT32_BE;
-const i32 = bin.INT32_BE;
-const i16 = bin.INT16_BE;
+const u8	= bin.UINT8;
+const u16	= bin.UINT16_BE;
+const u32	= bin.UINT32_BE;
+const i32	= bin.INT32_BE;
+const i16	= bin.INT16_BE;
+const f64	= bin.Float64_BE;
 
-const PSDColorMode = {
+const bool	= bin.as(u8, v => v !== 0, v => v ? 1 : 0);
+
+const ColorMode = {
 	Bitmap: 		0,
 	Grayscale: 		1,
 	Indexed: 		2,
@@ -18,7 +21,7 @@ const PSDColorMode = {
 	Lab: 			9,
 } as const;
 
-const PSDPlanes: Record<keyof typeof PSDColorMode, PlaneName[]> = {
+const Planes: Record<keyof typeof ColorMode, PlaneName[]> = {
 	Bitmap: 		['Y'],
 	Grayscale: 		['Y'],
 	Indexed: 		['I'],
@@ -29,41 +32,29 @@ const PSDPlanes: Record<keyof typeof PSDColorMode, PlaneName[]> = {
 	Lab: 			['L', 'La', 'Lb'],
 };
 
-const PSDCompression = {
+const Compression = {
 	Raw: 			0,
 	RLE: 			1,
 	Zip: 			2,
 	ZipPrediction: 	3,
 } as const;
 
-const PSDMaskKinds = {
-	userMask: 0,
-	vectorMask: 1,
+const MaskKinds = {
+	userMask:		0,
+	vectorMask:		1,
 } as const;
 
-const PSDMaskFlags = {
-	disabled: 1 << 0,
-	invert: 1 << 1,
-	realUserMask: 1 << 2,
+const MaskFlags = {
+	disabled: 		1 << 0,
+	invert: 		1 << 1,
+	realUserMask:	1 << 2,
 } as const;
 
-const PSDDisplayInfoKind = bin.as(u8, bin.EnumString({
+const DisplayInfoKind = bin.as(u8, bin.EnumString({
 	alpha: 0,
 	visible: 1,
 	spot: 2,
 } as const));
-
-const _PSDChannelIds = {
-	//R:					0,
-	//G:					1,
-	//B:					2,
-	//A:					3,
-	layerTransparencyMask:	-1,
-	userMask:				-2,
-	realUserMask:			-3,
-	vectorMask:				-4,
-	clippingPath:			-5,
-} as const;
 
 const RESOURCE = {
 	PHOTOSHOP2INFO:		0x03E8,	// 1000 (Obsolete--Photoshop 2.0 only) Contains five 2-byte values: number of channels, rows, columns, depth, and mode
@@ -152,9 +143,71 @@ const RESOURCE = {
 	PRINTFLAGSINFO:		0x2710,	// 10000 Print flags information. 2 bytes version (=1), 1 byte center crop marks, 1 byte (=0), 4 bytes bleed width value, 2 bytes bleed width scale.
 } as const;
 
-const PSDStringResource	= {value: bin.RemainingString('latin1')};
+const unicode	= bin.String(u32, 'utf16be', true);		// its length counts the terminator
+const ostype	= bin.String(4, 'latin1');
+const bytes		= bin.Buffer(u32, Uint8Array);
+// a class or key id: four characters, or a length (not 0) and as many
+const id		= bin.String(bin.as(u32, v => v || 4, (v: number) => v === 4 ? 0 : v), 'latin1');
 
-const PSDImageResource = {
+const Reference = {
+	type:	ostype,
+	_:		bin.Switch('type', {
+		prop:	{name: unicode, classId: id, keyId: id},
+		Clss:	{name: unicode, classId: id},
+		Enmr:	{name: unicode, classId: id, typeId: id, enumId: id},
+		rele:	{name: unicode, classId: id, offset: u32},
+		Idnt:	{value: u32},
+		indx:	{value: u32},
+		name:	{name: unicode, classId: id, value: unicode},
+	}),
+};
+
+export interface Descriptor0 {
+	name: string;
+	classId: string;
+	items: Record<string, DescriptorValue>;
+}
+
+const DescriptorValue = {
+	type:	ostype,
+	_:		bin.Switch('type', {
+		Objc:	{value:		bin.FuncType((): bin.TypeT<Descriptor0> => Descriptor as any)},
+		GlbO:	{value:		bin.FuncType((): bin.TypeT<Descriptor0> => Descriptor as any)},
+		VlLs:	{value:		bin.Array(u32, bin.FuncType((): bin.Type => DescriptorValue))},
+		doub:	{value:		f64},
+		long:	{value:		i32},
+		comp:	{value:		bin.as(bin.INT64_BE, Number, (v: number) => BigInt(v))},
+		UntF:	{unit:		ostype, value: f64},
+		TEXT:	{value:		unicode},
+		bool:	{value:		bool},
+		enum:	{typeId:	id, value: id},
+		type:	{name:		unicode, value: id},
+		GlbC:	{name:		unicode, value: id},
+		alis:	{value:		bytes},
+		tdta:	{value:		bin.as(bin.String(u32, 'latin1'), b => parseEngine(b), d=>writeEngine(d))},
+		'Pth ':	{value:		bytes},
+		'obj ':	{value:		bin.Array(u32, Reference)},
+	}),
+};
+//export type DescriptorValue	= Omit<bin.ReadType<typeof DescriptorValue>, 'Objc'|'GlbO'> & {Objc: Descriptor, GlbO: Descriptor };
+export type DescriptorValue	= bin.ReadType<typeof DescriptorValue>;
+
+const Descriptor = {
+	name:		unicode,
+	classId:	id,
+	items:		bin.as(bin.Array(u32, {
+		key:	id,
+		value:	DescriptorValue,
+	}),
+		x => Object.fromEntries(x.map(i => [i.key.trim(), i.value])) as Record<string, DescriptorValue>,
+		x => Object.entries(x).map(([key, value]) => ({key: key.padEnd(4, ' '), value}))
+	)
+};
+export type Descriptor	= bin.ReadType<typeof Descriptor>;
+
+const StringResource	= {value: bin.RemainingString('latin1')};
+
+const ImageResource = {
 	signature: bin.Expect(bin.Aligned(2, bin.String(4)), '8BIM'),
 	id:		bin.as(u16, bin.EnumString(RESOURCE)),
 	name:	bin.String(u8, 'latin1'),
@@ -177,41 +230,41 @@ const PSDImageResource = {
 			identifiers: bin.RemainingArray(u32),
 		},
 		"QUICKMASK": {
-			channelId: i16,
-			initiallyEmpty: u8,
+			channelId:		i16,
+			initiallyEmpty: bool,
 		},
 		"DISPLAYINFO": {
 			records: bin.RemainingArray({
-				colorSpace: u16,
-				colorComponents: bin.Array(4, u16),
-				opacity: u16,
-				kind: PSDDisplayInfoKind,
+				colorSpace:			u16,
+				colorComponents:	bin.Array(4, u16),
+				opacity:			u16,
+				kind:				DisplayInfoKind,
 				_: u8,
 			}),
 		},
 		"DISPLAYINFO2": {
-			version: u32,
+			version:	u32,
 			records: bin.RemainingArray({
-				colorSpace: u16,
-				colorComponents: bin.Array(4, u16),
-				opacity: u16,
-				kind: PSDDisplayInfoKind,
+				colorSpace:			u16,
+				colorComponents:	bin.Array(4, u16),
+				opacity:			u16,
+				kind:				DisplayInfoKind,
 			}),
 		},
-		"CAPTION":				PSDStringResource,
-		"BACKGROUNDCOLOUR":		PSDStringResource,
-		"PRINTFLAGS":			PSDStringResource,
-		"GRAYSCALEINGO":		PSDStringResource,
-		"HALFTONEINFO":			PSDStringResource,
-		"DUOHALFTONEINGO":		PSDStringResource,
-		"GRAYSCALETRANSFER":	PSDStringResource,
-		"COLOURTRANSFER":		PSDStringResource,
-		"DUOTONETRANSFER":		PSDStringResource,
+		"CAPTION":				StringResource,
+		"BACKGROUNDCOLOUR":		StringResource,
+		"PRINTFLAGS":			StringResource,
+		"GRAYSCALEINGO":		StringResource,
+		"HALFTONEINFO":			StringResource,
+		"DUOHALFTONEINGO":		StringResource,
+		"GRAYSCALETRANSFER":	StringResource,
+		"COLOURTRANSFER":		StringResource,
+		"DUOTONETRANSFER":		StringResource,
 		default: {data: bin.Remainder},
 	})),
 };
 
-type PSDImageResource = bin.ReadType<typeof PSDImageResource>;
+type ImageResource = bin.ReadType<typeof ImageResource>;
 
 function readCompressed(spec: bin.Type) {
 	return {
@@ -267,7 +320,7 @@ const RLERows: bin.TypeT<Uint8Array> = {
 	},
 };
 
-const PSDPixels = bin.Switch(bin.as(u16, bin.EnumString(PSDCompression)), {
+const Pixels = bin.Switch(bin.as(u16, bin.EnumString(Compression)), {
 	Raw: {
 		channelData: bin.FuncType(s => bin.Buffer(s => s.obj.obj.width * s.obj.obj.height,  bin.typedArray.Uint(s.obj.obj.depth)))
 	},
@@ -284,39 +337,344 @@ const PSDPixels = bin.Switch(bin.as(u16, bin.EnumString(PSDCompression)), {
 			bin.as(bin.FuncType(s => bin.Buffer(s => s.obj.obj.width * s.obj.obj.height,  bin.typedArray.Uint(s.obj.obj.depth))), prediction)
 		))
 	},
-}, (value: any) => (value.compression ?? "RLE") as keyof typeof PSDCompression);
+}, (value: any) => (value.compression ?? "RLE") as keyof typeof Compression);
 
 // rows of 8-bit samples, a channel after another, as the data of a channel (or of the merged image) with its compression
 function codePixels(channelData: Uint8Array, width: number, height: number) {
 	const s = new bin.growingStream();
 	s.obj = {width, height, depth: 8};
 	// no rows (an empty layer) have nothing to code
-	bin.write(s, PSDPixels, {compression: channelData.length ? 'RLE' : 'Raw', channelData});
+	bin.write(s, Pixels, {compression: channelData.length ? 'RLE' : 'Raw', channelData});
 	return s.terminate();
 }
 
-const PSDLayerRecord = {
+//-----------------------------------------------------------------------------
+//	a layer's tagged blocks
+//-----------------------------------------------------------------------------
+
+// a coordinate of a path: a fraction of the canvas, 8.24 fixed point
+const fixed8_24 = bin.as(i32, v => v / 0x1000000, (v: number) => Math.round(v * 0x1000000));
+const KnotPoint = {y: fixed8_24, x: fixed8_24};
+
+// the bytes after a block's contents which make its length a multiple of four, kept as they were (and made when there are none)
+const BlockPadding: bin.TypeT<Uint8Array | undefined> = {
+	get: s => bin.read(s, bin.Remainder),
+	put: (s, v) => v ? bin.write(s, bin.Buffer(v.length), v) : s.align(4),
+};
+
+// the records of a path, each 26 bytes: a selector and what it says. A subpath is its length record then that many knots.
+const PathRecord = bin.Size(26, {
+	selector:	u16,
+	_:			bin.Switch('selector', {
+		0:	{count: u16, operation: i16, shape: u16, reserved: bin.Buffer(18)},		// the length of a closed subpath; operation: 0 exclude, 1 combine, 2 subtract, 3 intersect
+		3:	{count: u16, operation: i16, shape: u16, reserved: bin.Buffer(18)},		// and of an open one
+		1:	{before: KnotPoint, anchor: KnotPoint, after: KnotPoint},		// a knot of a closed subpath, its controls moving together
+		2:	{before: KnotPoint, anchor: KnotPoint, after: KnotPoint},		// and not
+		4:	{before: KnotPoint, anchor: KnotPoint, after: KnotPoint},		// the same of an open subpath
+		5:	{before: KnotPoint, anchor: KnotPoint, after: KnotPoint},
+		6:	{reserved: bin.Buffer(24)},												// path fill rule
+		7:	{top: fixed8_24, left: fixed8_24, bottom: fixed8_24, right: fixed8_24, resolution: fixed8_24, reserved: bin.Buffer(4)},	// clipboard
+		8:	{initialFill: u16, reserved: bin.Buffer(22)},
+		default: {reserved: bin.Buffer(24)},
+	}),
+});
+
+// as many records as fit (a block's length is made a multiple of four, which leaves a part of a record at the end of some)
+const PathRecords = bin.Array((s, n?: number) => n ?? Math.floor((s.remaining() ?? 0) / 26), PathRecord);
+
+// an adjustment layer's records: levels (gamma is stored in hundredths), curves (points are output then input) and hue/saturation
+const LevelsRecord = {inputFloor: u16, inputCeiling: u16, outputFloor: u16, outputCeiling: u16, gamma: bin.as(u16, v => v / 100, v => Math.round(v * 100))};
+const CurvePoints = bin.Array(u16, {output: u16, input: u16});
+const HueSaturation = {hue: i16, saturation: i16, lightness: i16};
+const bitCount = (n: number) => n.toString(2).replace(/0/g, '').length;
+
+export type PathRecord		= bin.ReadType<typeof PathRecord>;
+export type LevelsRecord	= bin.ReadType<typeof LevelsRecord>;
+export type CurvePoints		= bin.ReadType<typeof CurvePoints>;
+export type HueSaturation	= bin.ReadType<typeof HueSaturation>;
+
+
+const LayerBlock = {
+	signature:	bin.Expect(bin.String(4), '8BIM'),
+	key:		bin.String(4),
+	_:			bin.Size(u32, bin.Switch('key', {
+		vmsk:	{version: u32, flags: u32, paths: PathRecords, padding: BlockPadding},	// the vector mask: flags 1 invert, 2 not linked, 4 disabled
+		vsms:	{version: u32, flags: u32, paths: PathRecords, padding: BlockPadding},
+		SoCo:	{version: u32, descriptor: Descriptor, padding: BlockPadding},						// a solid colour fill layer
+		GdFl:	{version: u32, descriptor: Descriptor, padding: BlockPadding},						// a gradient
+		PtFl:	{version: u32, descriptor: Descriptor, padding: BlockPadding},						// a pattern
+		vstk:	{version: u32, descriptor: Descriptor, padding: BlockPadding},						// a shape's stroke
+		vscg:	{kind: bin.String(4), version: u32, descriptor: Descriptor, padding: BlockPadding},	// a shape's fill (kind is SoCo, GdFl or PtFl)
+		nvrt:	{padding: BlockPadding},															// adjustment layers: invert
+		thrs:	{level: u16, padding: BlockPadding},												// threshold
+		post:	{levels: u16, padding: BlockPadding},												// posterize
+		brit:	{brightness: i16, contrast: i16, mean: i16, labOnly: bool, padding: BlockPadding},	// brightness and contrast
+		levl:	{version: u16, records: bin.Array(29, LevelsRecord), padding: BlockPadding},		// levels: the composite, then red, green and blue
+		curv:	{flags: u8, version: u16, channels: u32, curves: bin.Array(s => bitCount(s.obj.channels), CurvePoints), padding: BlockPadding},	// curves: a bit for each channel there is
+		hue2:	{version: u16, colorize: bool, reserved: u8, colorization: HueSaturation, master: HueSaturation, ranges: bin.Array(6, {bounds: bin.Array(4, i16), ...HueSaturation}), padding: BlockPadding},	// hue/saturation
+		blwh:	{version: u32, descriptor: Descriptor, padding: BlockPadding},						// black and white
+		CgEd:	{version: u32, descriptor: Descriptor, padding: BlockPadding},						// an adjustment layer's settings, as a descriptor (brightness and contrast have them here)
+		blnc:	{cyanRed: bin.Array(3, i16), magentaGreen: bin.Array(3, i16), yellowBlue: bin.Array(3, i16), preserveLuminosity: bool, padding: BlockPadding},	// colour balance: shadows, midtones, highlights
+		lfx2:	{effectsVersion: u32, version: u32, descriptor: Descriptor, padding: BlockPadding},			// the layer's effects (a version of them, then the descriptor as the others have it)
+		TySh:	{																					// a text layer: where its text is, what it says (a descriptor, with the styled runs as EngineData in its `EngineData` item) and how it is warped
+			version:		u16,
+			transform:		bin.Array(6, f64),			// xx, xy, yx, yy, tx, ty
+			textVersion:	u16,
+			textDescriptorVersion: u32,
+			text:			Descriptor,
+			warpVersion:	u16,
+			warpDescriptorVersion: u32,
+			warp:			Descriptor,
+			bounds:			bin.Array(4, i32),			// left, top, right, bottom
+			padding:		BlockPadding,
+		},
+		default: {data: bin.Remainder},
+	})),
+};
+export type LayerBlock = bin.ReadType<typeof LayerBlock>;
+
+
+// how dense and how soft the masks are, where a layer's mask data says it has them: which are there (1 the mask's density, 2 its
+// feather, 4 the vector mask's density, 8 its feather), then those
+const MaskParameters = {
+	which:			u8,
+	density:		bin.Optional(s => s.obj.which & 1, u8),
+	feather:		bin.Optional(s => s.obj.which & 2, f64),
+	vectorDensity:	bin.Optional(s => s.obj.which & 4, u8),
+	vectorFeather:	bin.Optional(s => s.obj.which & 8, f64),
+};
+
+// the bytes the mask data ends with, kept as they were; where there are none, as many as make it 20 bytes long, as Photoshop has it
+const MaskPadding: bin.TypeT<Uint8Array | undefined> = {
+	get: s => bin.read(s, bin.Remainder),
+	put: (s, v) => {
+		const padding = v ?? new Uint8Array(Math.max(0, 20 - s.tell()));
+		return bin.write(s, bin.Buffer(padding.length), padding);
+	},
+};
+
+// A layer record's mask data: where the mask is, what it is outside there, and how it is applied; then the masks' parameters, if it
+// says it has them; then, if there is room for it, the layer's own ('real') mask, which is there when the first is the vector mask
+// drawn (flag 8) and the layer has a mask of its own as well (whose pixels are channel -3)
+const LayerMask = {
+	top:		i32,
+	left:		i32,
+	bottom:		i32,
+	right:		i32,
+	default:	u8,
+	flags:		u8,		// 1: its position is relative to the layer, 2: disabled, 4: inverted, 8: drawn from other data (the vector mask), 16: parameters follow
+	parameters:	bin.Optional(s => s.obj.flags & 16, MaskParameters),
+	real:		bin.Optional((s: bin._stream, v?: unknown) => v !== undefined || (s.remaining() ?? 0) >= 18, {
+		flags:		u8,
+		default:	u8,
+		top:		i32,
+		left:		i32,
+		bottom:		i32,
+		right:		i32,
+	}),
+	padding:	MaskPadding,
+};
+
+const LayerRecord = {
 	top:			i32,
 	left:			i32,
 	bottom:			i32,
 	right:			i32,
 	channelInfo:	bin.Array(u16, {
-		id:		i16,
-		length:	u32,
+		id:				i16,
+		length:			u32,
 	}),
 	blendSig:		bin.String(4),
 	blendMode:		bin.String(4),
 	opacity:		u8,
-	clipping:		u8,
+	clipping:		bool,
 	flags:			u8,
 	filler:			u8,
 	extraData:		bin.Size(u32, {
-		layerMaskData:			bin.Buffer(u32, Uint8Array),
+		layerMaskData:			bin.Size(u32, LayerMask, true),
 		layerBlendingRanges:	bin.Buffer(u32, Uint8Array),
 		name: 					bin.String(u8, 'latin1'),	// a Pascal string: no terminator, which the padding that follows is not
-		additionalLayerInfo:	bin.Aligned(4, bin.Remainder),
+		blocks:					bin.Aligned(4, bin.objectWithNames(bin.RemainingArray(LayerBlock), 'key')),
 	}),
 };
+type LayerRecord = bin.ReadType<typeof LayerRecord>;
+export type LayerBlocks = LayerRecord['extraData']['blocks'];
+
+//-----------------------------------------------------------------------------
+//	EngineData
+//-----------------------------------------------------------------------------
+
+/** A number or a boolean as the text it was (24.0 is not 24): plain data, so that it survives being posted to a webview and back. */
+export interface EngineToken { token: string; }
+export type EngineValue = number | boolean | string | EngineToken | Name | EngineValue[] | { [key: string]: EngineValue };
+type EngineDict = Record<string, EngineValue>
+
+export interface Name { name: string; }
+
+export function parseEngine(s: string): EngineDict {
+	const WHITE = /\s/;
+//	let s = '';
+//	for (let i = 0; i < bytes.length; i += 8192)
+//		s += String.fromCharCode(...bytes.subarray(i, i + 8192));
+	let i = 0;
+
+	const skip = () => { while (i < s.length && WHITE.test(s[i])) i++; };
+	const word = () => { const start = i; while (i < s.length && !WHITE.test(s[i]) && !'[]<>()/'.includes(s[i])) i++; return s.slice(start, i); };
+
+	function value(): EngineValue {
+		skip();
+		const c = s[i];
+		if (c === '<' && s[i + 1] === '<') {
+			i += 2;
+			return dict();
+		}
+		if (c === '[') {
+			i++;
+			const out: EngineValue[] = [];
+			for (skip(); s[i] !== ']'; skip()) {
+				if (i >= s.length)
+					throw new Error('EngineData: array not closed');
+				out.push(value());
+			}
+			i++;
+			return out;
+		}
+		if (c === '(') {
+			let raw = '';
+			for (i++; s[i] !== ')'; i++) {
+				if (i >= s.length)
+					throw new Error('EngineData: string not closed');
+				if (s[i] === '\\')
+					i++;
+				raw += s[i];
+			}
+			i++;
+			if (raw.charCodeAt(0) !== 0xfe || raw.charCodeAt(1) !== 0xff)
+				return raw;
+			let out = '';
+			for (let i = 2; i + 1 < raw.length; i += 2)
+				out += String.fromCharCode(raw.charCodeAt(i) << 8 | raw.charCodeAt(i + 1));
+			return out;
+		}
+		if (c === '/') {
+			i++;
+			return {name: word()};
+		}
+		// a number or a boolean is kept as the text it was, which is written back as it was (24.0 is not 24), and is read (Number(token.token), or 'true') by whoever asks
+		const w = word();
+		if (w !== 'true' && w !== 'false' && (!w || Number.isNaN(Number(w))))
+			throw new Error(`EngineData: unexpected '${w || c}' at ${i}`);
+		return {token: w};
+	}
+
+	function dict(): EngineDict {
+		const out: EngineDict = {};
+		for (skip(); !(s[i] === '>' && s[i + 1] === '>'); skip()) {
+			if (s[i] !== '/')
+				throw new Error(`EngineData: expected a key at ${i}`);
+			i++;
+			const key = word();
+			out[key] = value();
+		}
+		i += 2;
+		return out;
+	}
+
+	skip();
+	if (s[i] !== '<' || s[i + 1] !== '<')
+		throw new Error('EngineData: not a dictionary');
+	i += 2;
+	return dict();
+}
+
+export const isDict = (v: unknown): v is EngineDict => typeof v === 'object' && v !== null && !Array.isArray(v) && !('token' in v) && !('name' in v);
+
+export function writeEngine(dict: EngineDict) {
+	const tabs = (n: number) => '\t'.repeat(n);
+
+	function scalar(v: EngineValue): string {
+		switch (typeof v) {
+			case 'boolean':
+				return String(v);
+			case 'number':
+				return String(v);
+			case 'string': {
+				let out = '\xfe\xff';
+				for (let i = 0; i < v.length; i++) {
+					const c = v.charCodeAt(i), lo = c & 255, hi = c >> 8;
+					for (const b of [hi, lo])
+						out += b === 0x28 || b === 0x29 || b === 0x5c ? '\\' + String.fromCharCode(b) : String.fromCharCode(b);
+				}
+				return `(${out})`;
+			}
+			case 'object':
+				if ('token' in v)
+					return (v as EngineToken).token;
+				if ('name' in v)
+					return '/' + v.name;
+			//fallthrough
+			default:
+				throw new Error('EngineData: not a scalar');
+		}
+	}
+
+	// a value at an indentation: what is after its key's name (a dictionary or array that has lines of its own starts on a new one)
+	function write(v: EngineValue, depth: number): string {
+		if (isDict(v)) {
+			let out = '<<\n';
+			for (const [k, x] of Object.entries(v))
+				out += `${tabs(depth + 1)}/${k}${isDict(x) ? `\n${tabs(depth + 1)}` : ' '}${write(x, depth + 1)}\n`;
+			return out + tabs(depth) + '>>';
+		}
+		if (Array.isArray(v)) {
+			if (v.every(x => !isDict(x) && !Array.isArray(x)))
+				return `[ ${v.map(scalar).join(' ')}${v.length ? ' ' : ''}]`;
+			return `[\n${v.map(x => `${tabs(depth)}${write(x, depth)}\n`).join('')}${tabs(depth)}]`;
+		}
+		return scalar(v);
+	}
+
+	return '\n\n' + write(dict, 0);
+//	const out = new Uint8Array(s.length);
+//	for (let i = 0; i < s.length; i++)
+//		out[i] = s.charCodeAt(i);
+//	return out;
+}
+
+//-----------------------------------------------------------------------------
+//	
+//-----------------------------------------------------------------------------
+
+// codePixels, in pieces: the rows are coded a few at a time, with `pause` called (and waited for) between them
+async function codePixelsAsync(channelData: Uint8Array, width: number, height: number, pause: Yielder) {
+	if (!channelData.length)
+		return codePixels(channelData, width, height);
+	const rows: Uint8Array[] = [];
+	for (let y = 0; y < height; y++) {
+		rows.push(rleEncode(channelData.subarray(y * width, (y + 1) * width), 1, width, n => 257 - n));
+		if ((y & 63) === 63)
+			await pause();
+	}
+	const out = new Uint8Array(2 + height * 2 + rows.reduce((n, r) => n + r.length, 0));
+	const view = new DataView(out.buffer);
+	view.setUint16(0, Compression.RLE);
+	let o = 2 + height * 2;
+	rows.forEach((r, y) => {
+		view.setUint16(2 + y * 2, r.length);
+		out.set(r, o);
+		o += r.length;
+	});
+	return out;
+}
+
+// interleaved samples as a plane of each channel after another
+function planar(pixels: ArrayLike<number>, channels: number) {
+	const n = pixels.length / channels, out = new Uint8Array(pixels.length);
+	for (let c = 0; c < channels; c++)
+		for (let i = 0, o = c * n; i < n; i++)
+			out[o + i] = pixels[i * channels + c];
+	return out;
+}
 
 const PSDSpec = {
 	sig: 					bin.Expect(bin.String(4), '8BPS'),
@@ -330,13 +688,13 @@ const PSDSpec = {
 	height: 				u32,
 	width: 					u32,
 	depth: 					u16,
-	colorMode: 				bin.as(u16, bin.EnumString(PSDColorMode)),
+	colorMode: 				bin.as(u16, bin.EnumString(ColorMode)),
 	colorModeData: 			bin.Size(u32, {r: bin.Buffer(256), g: bin.Buffer(256), b: bin.Buffer(256)}, true),
-	imageResources: 		bin.Size(u32, bin.RemainingArray(PSDImageResource)),
+	imageResources: 		bin.Size(u32, bin.RemainingArray(ImageResource)),
 	
 	layerAndMaskInfo: 		bin.Size(u32, {
 		layerInfo:			bin.Size(u32, {
-			layers:		bin.Array(bin.as(i16, v => Math.abs(v)), PSDLayerRecord),
+			layers:		bin.Array(bin.as(i16, v => Math.abs(v)), LayerRecord),
 			// every layer's channels, one after another; the layer information is an even number of bytes, so on writing
 			// this is padded to make it so (counting from the layer count, where the layer information starts)
 			imageData:	bin.as(bin.Remainder, {
@@ -356,7 +714,7 @@ const PSDSpec = {
 
 export type PSDSpec = bin.ReadType<typeof PSDSpec>;
 
-const PSDMaskNames = [
+const MaskNames = [
 	'transparencyMask',	//-1,
 	'userMask',			//-2,
 	'realUserMask',		//-3,
@@ -364,83 +722,66 @@ const PSDMaskNames = [
 	'clippingPath',		//-5,
 ] as const;
 
+export class PSDLayerImage extends LayerImage {
+	blocks?: LayerBlocks;
 
-// what a layer record's mask data starts with: where the mask is, what it is outside there, and how it is applied
-const PSDLayerMask = {
-	top:			i32,
-	left:			i32,
-	bottom:			i32,
-	right:			i32,
-	defaultColor:	u8,
-	flags:			u8,		// 1: its position is relative to the layer, 2: disabled, 4: inverted
-};
-
-// and as it is written: the shorter form, with two bytes to make it a multiple of four
-const PSDLayerMaskWrite = {...PSDLayerMask, padding: bin.Buffer(2)};
-
-class PSDLayerImage extends LayerImage {
-
-	constructor(layer: bin.ReadType<typeof PSDLayerRecord>, imageData: Uint8Array, psd: PSD) {
-		const width		= layer.right - layer.left;
-		const height	= layer.bottom - layer.top;
-		const depth		= psd.psd.depth;
-		super('2d', width, height);
+	constructor(layer: LayerRecord, imageData: Uint8Array, psd: PSD) {
+		super('2d', layer.right - layer.left, layer.bottom - layer.top);
 
 		this.name		= layer.extraData.name;
 		this.left		= layer.left;
 		this.top		= layer.top;
 		this.opacity	= layer.opacity / 255;
 		this.visible	= !(layer.flags & 2);
-		this.blendMode	= layer.blendMode;
-		this.clipped	= layer.clipping !== 0;
+		this.blendMode	= layer.blendMode.trimEnd();
+		this.clipped	= !!layer.clipping;
+		this.blocks		= layer.extraData.blocks;
 
-		// the layer mask: its pixels have the size of its own rectangle, not the layer's
-		let maskWidth = 0, maskHeight = 0;
-		let maskPixels: ArrayLike<number> | undefined;
-		const data = layer.extraData.layerMaskData;
-		if (data.length >= 18) {
-			const m = new bin.stream(data).read(PSDLayerMask);
-			const relative	= m.flags & 1 ? 1 : 0;
-			maskWidth		= Math.max(0, m.right - m.left);
-			maskHeight		= Math.max(0, m.bottom - m.top);
+		// The layer mask: its pixels have the size of its own rectangle, not the layer's. Where the mask data's is the vector mask drawn
+		// (which is not kept, as it is made from the vector mask), the layer's own is the 'real' one that follows, if there is one.
+		const m			= layer.extraData.layerMaskData;
+		const size		= (r: {left: number, top: number, right: number, bottom: number}) => ({width: Math.max(0, r.right - r.left), height: Math.max(0, r.bottom - r.top)});
+		const drawn		= m ? size(m) : {width: 0, height: 0};
+		const own		= m && (m.flags & 8 ? m.real : m), ownChannel = m && m.flags & 8 ? -3 : -2, ownSize = own ? size(own) : drawn;
+		let maskPixels: Samples | undefined;
+		if (own) {
+			const relative	= own.flags & 1 ? 1 : 0;
 			this.mask = {
-				left:			m.left + (relative ? layer.left : 0),
-				top:			m.top + (relative ? layer.top : 0),
-				width:			maskWidth,
-				height:			maskHeight,
-				defaultColor:	m.defaultColor,
-				disabled:		!!(m.flags & 2),
-				inverted:		!!(m.flags & 4),
+				left:			own.left + (relative ? layer.left : 0),
+				top:			own.top + (relative ? layer.top : 0),
+				...ownSize,
+				default:		own.default,
+				disabled:		!!(own.flags & 2),
+				inverted:		!!(own.flags & 4),
+				density:		m.parameters?.density,
+				feather:		m.parameters?.feather,
 				getPixels:		async () => maskPixels ?? new Uint8Array(0),
 			};
 		}
+		this.vectorMaskDensity = m?.parameters?.vectorDensity;
+		this.vectorMaskFeather = m?.parameters?.vectorFeather;
 
-		const planeNames = Object.keys(psd.planes) as PlaneName[];
+		const depth		= psd.psd.depth;
+		const planeNames = Object.keys(psd.planes);
 		let offset = 0;
 		for (const channel of layer.channelInfo) {
-			// the other masks (of vectors, or the real one) are not read; nor is a mask with nothing in its rectangle
-			if (channel.id < -2 || channel.id === -2 && !(maskWidth && maskHeight)) {
-				offset += channel.length;
-				continue;
-			}
-			const w = channel.id === -2 ? maskWidth : width, h = channel.id === -2 ? maskHeight : height;
-			const pixels	= new bin.stream(imageData.subarray(offset, offset + channel.length)).read(PSDPixels, {width: w, height: h, depth});
-			if (channel.id === -2) {
+			const {width, height} = channel.id === -2 ? drawn : channel.id === -3 ? ownSize : this;
+			const pixels	= new bin.stream(imageData.subarray(offset, offset + channel.length)).read(Pixels, {width, height, depth});
+			if (channel.id === ownChannel) {
 				maskPixels = pixels.channelData;
-				offset += channel.length;
-				continue;
+			} else if (channel.id > -2) {
+				this.planes[(channel.id < 0 ? MaskNames[-channel.id - 1] : planeNames[channel.id]) as PlaneName] = {
+					width, height,
+					getPixels: async _options => pixels.channelData
+				};
 			}
-			this.planes[channel.id < 0 ? PSDMaskNames[-channel.id - 1] as PlaneName : planeNames[channel.id]] = {
-				width: w, height: h,
-				getPixels: async _options => pixels.channelData
-			};
 			offset += channel.length;
 		}
 	}
 	async getPixels(options: Options): Promise<Result> {
 		const result = await getPixels(this, options);
 		// the colour channels are the layer's own; its transparency is a channel of its own, which RGBA takes alpha from
-		const mask = this.planes[PSDMaskNames[0] as PlaneName];
+		const mask = this.planes[MaskNames[0] as PlaneName];
 		if (mask && options.plane === 'RGBA') {
 			const alpha = await mask.getPixels!(options);
 			const scale = sampleMax(result.pixels) / sampleMax(alpha);
@@ -451,14 +792,29 @@ class PSDLayerImage extends LayerImage {
 	}
 };
 
+export interface PSDCompositeChannelInfo {
+	kind:				string;
+	name?:				string;
+	alphaIdentifier?:	number;
+	displayInfo?: {
+		colorSpace:			number;
+		colorComponents:	number[];
+		opacity:			number;
+	};
+	quickMask?: {
+		channelId:		number;
+		initiallyEmpty:	boolean;
+	};
+};
+
 export class PSD extends Image {
 
 	constructor(public psd: PSDSpec) {
 		const width = psd.width, height = psd.height;
 		super('2d', width, height);
 
-		const pixels	= new bin.stream(psd.body).read(PSDPixels, {width, height: height * psd.channels, depth: psd.depth});
-		const planeNames = PSDPlanes[psd.colorMode];
+		const pixels	= new bin.stream(psd.body).read(Pixels, {width, height: height * psd.channels, depth: psd.depth});
+		const planeNames = Planes[psd.colorMode];
 
 		for (let i = 0; i < psd.channels; i++)
 			this.planes[i < planeNames.length ? planeNames[i] : 'A'] = {width, height, getPixels: async _options => pixels.channelData.subarray(width * height * i, width * height * (i + 1))};
@@ -467,15 +823,15 @@ export class PSD extends Image {
 			this.unpalette = i => [this.psd.colorModeData!.r[i], this.psd.colorModeData!.g[i], this.psd.colorModeData!.b[i]];
 	}
 
-	private resource<K extends PSDImageResource['id']>(id: K) {
-		return this.psd.imageResources.find((r): r is Extract<PSDImageResource, {id: K}> => r.id === id);
+	private resource<K extends ImageResource['id']>(id: K) {
+		return this.psd.imageResources.find((r): r is Extract<ImageResource, {id: K}> => r.id === id);
 	}
 
-	getCompositeChannelInfo(channel: number) {
+	getCompositeChannelInfo(channel: number): PSDCompositeChannelInfo | undefined {
 		if (channel < 0 || channel >= this.psd.channels)
 			return;
 
-		const planeNames = PSDPlanes[this.psd.colorMode];
+		const planeNames	= Planes[this.psd.colorMode];
 		if (channel < planeNames.length)
 			return {kind: 'color', name: planeNames[channel]};
 
@@ -527,10 +883,8 @@ export class PSD extends Image {
 				throw new Error(`Layer ${options.layer} not found`);
 			image = layer;
 		} else {
-			const comp = Array.from({length: this.psd.channels}, (_, channel) => this.getCompositeChannelInfo(channel));
-			console.log('Composite channels:', comp);
-
-
+			//const comp = Array.from({length: this.psd.channels}, (_, channel) => this.getCompositeChannelInfo(channel));
+			//console.log('Composite channels:', comp);
 		}
 		return getPixels(image, options, this.unpalette);
 	}
@@ -542,39 +896,44 @@ export class PSD extends Image {
 	// A PSD of the image as it is: its palette indices, grey or colour, with alpha if it has any. If it has layers (see
 	// Image.getLayer, and LayerInfo for how each is placed and shown) they are written too, and the image is then the
 	// merged picture of them.
-	static async save(image: Image): Promise<Uint8Array> {
+	static async save(image: Image, yielding: Yielder = async () => {}): Promise<Uint8Array> {
 		// The layer information of an image's layers (its getLayer(0), getLayer(1)... until there are none), bottom first
-		const records: bin.ReadType<typeof PSDLayerRecord>[] = [];
+		const records: LayerRecord[] = [];
 		const data: Uint8Array[] = [];
 		for (let index = 0, layer; (layer = image.getLayer(index)); index++) {
 			const rgba = (await layer.getPixels({plane: 'RGBA', array: Uint8Array})).pixels;
 
 			const {width, height} = layer;
-			const channels	= [-1, 0, 1, 2].map(id => {
+			const channels: {id: number, data: Uint8Array}[] = [];
+			for (const id of [-1, 0, 1, 2]) {
 				const plane = new Uint8Array(width * height);
 				for (let i = 0, c = id < 0 ? 3 : id; i < plane.length; i++)
 					plane[i] = rgba[i * 4 + c];
-				return {id, data: codePixels(plane, width, height)};
-			});
+				await yielding();
+				channels.push({id, data: await codePixelsAsync(plane, width, height, yielding)});
+			}
 
-			// its mask, which is a channel of its own, the size of the mask's rectangle
+			// Its mask, which is a channel of its own, the size of the mask's rectangle; and the parameters of it and the vector mask. With
+			// parameters and no mask, the mask data is as Photoshop has it for a vector mask alone: one drawn from it (flag 8), with no pixels.
 			const mask = layer.mask;
-			let layerMaskData = new Uint8Array(0);
-			if (mask) {
-				const pixels = mask.width && mask.height ? await mask.getPixels() : undefined;
-				channels.push({id: -2, data: codePixels(pixels ? Uint8Array.from(pixels) : new Uint8Array(0), pixels ? mask.width : 0, pixels ? mask.height : 0)});
+			const which = (mask?.density !== undefined ? 1 : 0) | (mask?.feather !== undefined ? 2 : 0) | (layer.vectorMaskDensity !== undefined ? 4 : 0) | (layer.vectorMaskFeather !== undefined ? 8 : 0);
+			const parameters = which ? {which, density: mask?.density, feather: mask?.feather, vectorDensity: layer.vectorMaskDensity, vectorFeather: layer.vectorMaskFeather} : undefined;
+			let layerMaskData;
+			if (mask || parameters) {
+				const pixels = mask && mask.width && mask.height ? await mask.getPixels() : undefined;
+				channels.push({id: -2, data: codePixels(pixels ? Uint8Array.from(pixels) : new Uint8Array(0), pixels ? mask!.width : 0, pixels ? mask!.height : 0)});
 
-				const s = new bin.growingStream();
-				bin.write(s, PSDLayerMaskWrite, {
-					top:			mask.top,
-					left:			mask.left,
-					bottom:			mask.top + (pixels ? mask.height : 0),
-					right:			mask.left + (pixels ? mask.width : 0),
-					defaultColor:	mask.defaultColor,
-					flags:			(mask.disabled ? 2 : 0) | (mask.inverted ? 4 : 0),
-					padding:		new Uint8Array(2),
-				});
-				layerMaskData = s.terminate();
+				layerMaskData = {
+					top:		mask?.top ?? 0,
+					left:		mask?.left ?? 0,
+					bottom:		(mask?.top ?? 0) + (pixels ? mask!.height : 0),
+					right:		(mask?.left ?? 0) + (pixels ? mask!.width : 0),
+					default:	mask?.default ?? 255,
+					flags:		(mask ? (mask.disabled ? 2 : 0) | (mask.inverted ? 4 : 0) : 8) | (parameters ? 16 : 0),
+					parameters,
+					real:		undefined,
+					padding:	undefined,
+				};
 			}
 
 			const top = layer.top ?? 0, left = layer.left ?? 0;
@@ -586,14 +945,14 @@ export class PSD extends Image {
 				blendSig:		'8BIM',
 				blendMode:		(layer.blendMode ?? 'norm').padEnd(4).slice(0, 4),
 				opacity:		Math.round(Math.max(0, Math.min(1, layer.opacity ?? 1)) * 255),
-				clipping:		layer.clipped ? 1 : 0,
+				clipping:		layer.clipped ?? false,
 				flags:			8 | (layer.visible === false ? 2 : 0),	// bit 3: pixel data irrelevant to appearance (as Photoshop writes it); bit 1: hidden
 				filler:			0,
 				extraData: {
 					layerMaskData,
 					layerBlendingRanges:	new Uint8Array(0),
 					name:					layer.name ?? `Layer ${index + 1}`,
-					additionalLayerInfo:	new Uint8Array(0),
+					blocks:					(layer as LayerImage & {blocks: LayerBlocks}).blocks ?? {},
 				},
 			});
 			data.push(...channels.map(c => c.data));
@@ -601,8 +960,10 @@ export class PSD extends Image {
 
 		const layerInfo = records.length ? {layers: records, imageData: bin.typedArray.concatenate(data)} : undefined;
 
+		await yielding();
 		const {plane, width, height, pixels, palette} = await saveable(image, layerInfo ? ['RGB', 'RGBA'] : ['I', 'Y', 'YA', 'RGB', 'RGBA']);
 		const channels	= pixels.length / (width * height);
+		const merged	= await codePixelsAsync(planar(pixels, channels), width, height * channels, yielding);
 		const table		= (k: number) => Uint8Array.from({length: 256}, (_, i) => palette?.[i]?.[k] ?? 0);
 		const s = new bin.growingStream();
 		bin.write(s, PSDSpec, {
@@ -614,10 +975,8 @@ export class PSD extends Image {
 			colorModeData:		palette && {r: table(0), g: table(1), b: table(2)},
 			imageResources:		[],
 			layerAndMaskInfo:	layerInfo && {layerInfo, globalLayerMaskInfo: undefined},
-			body:				codePixels(bin.typedArray.concatenate(Array.from({length: channels}, (_, c) => Uint8Array.from(pixels.filter((_, i) => i % channels === c)))), width, height * channels),
+			body:				merged,
 		});
 		return s.terminate();
 	}
 }
-
-export type PSDCompositeChannelInfo = NonNullable<ReturnType<PSD['getCompositeChannelInfo']>>;

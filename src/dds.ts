@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, PlaneName, PlaneType, Result, Type, putRgb, putRgba, ycbcrToRgb, to255, mipSize, toArray, saveable, ownPlane} from './common';
+import {Image, LayerImage, Options, PlaneName, PlaneType, Result, Type, putRgb, putRgba, ycbcrToRgb, to255, mipSize, toArray, saveable, ownPlane} from './common.js';
 
 const u32 = bin.UINT32_LE;
 // a structure's size that counts its own four bytes
@@ -293,6 +293,8 @@ const LayoutInfo: Record<string, LAYOUT | LAYOUT[]> = {
 	R10G10B10A2:		{ plane: 'RGBA', 	array: r10g10b10a2 },
 	R11G11B10:			{ plane: 'RGB', 	array: bin.typedArray.BitFields({ r: 11, g: 11, b: 10	})},
 	R8G8B8A8:			{ plane: 'RGBA', 	array: r8g8b8a8 },
+	B8G8R8A8:			{ plane: 'RGBA', 	array: bin.typedArray.BitFields({ b: 8, g: 8, r: 8, a: 8 })},
+	B8G8R8X8:			{ plane: 'RGB', 	array: bin.typedArray.BitFields({ b: 8, g: 8, r: 8, x: 8 })},
 	R16G16:				{ plane: 'RG', 		array: r16g16 },
 	R32:				{ plane: 'R', 		array: Uint32Array },
 	R24G8:				{ plane: 'RG', 		array: bin.typedArray.BitFields({ r: 24, g: 8 })},
@@ -583,17 +585,60 @@ function linearize(src: bin.typedArray.TypedArray<any>, bw: number, bh: number) 
 	return out;
 }
 
-function copyPlane<T>(src: ArrayLike<T>, width: number, height: number, srcStride: number, dstSize: number, put: (i: number, src: T) => void) {
+// Where in a pixel each of r, g, b, a is when they are each a whole byte (-1 for one there isn't), so they can be copied
+// as bytes rather than through the pixels' bitfields, which is many times slower
+const ByteChannels: Record<string, number[]> = {
+	R8G8B8A8:	[0, 1, 2, 3],
+	B8G8R8A8:	[2, 1, 0, 3],
+	B8G8R8X8:	[2, 1, 0, -1],
+	R8G8:		[0, 1, -1, -1],
+};
+
+function maskBytes(bits: number, masks: number[]) {
+	if (bits & 7)
+		return;
+	const bytes = masks.map(mask => {
+		if (!mask)
+			return -1;
+		const shift = bin.lowestSetIndex(mask);
+		return shift % 8 === 0 && shift < bits && (mask >>> shift) === 0xff ? shift / 8 : NaN;
+	});
+	return bytes.every(b => !isNaN(b)) ? bytes : undefined;
+}
+
+// `count` pixels of `size` bytes, as `channels.length` bytes each: channel c from byte channels[c] of the pixel, or
+// 0 (255 for alpha) where that is -1
+function swizzleBytes(src: Uint8Array, count: number, size: number, channels: number[]) {
+	const out = channels.length;
+	if (out === size && channels.every((c, i) => c === i))
+		return src.slice(0, count * size);
+
+	const pixels = new Uint8Array(count * out);
+	for (let c = 0; c < out; c++) {
+		const k = channels[c];
+		if (k >= 0) {
+			for (let i = k, j = c; j < pixels.length; i += size, j += out)
+				pixels[j] = src[i];
+		} else if (c === 3) {
+			for (let j = c; j < pixels.length; j += out)
+				pixels[j] = 255;
+		}
+	}
+	return pixels;
+}
+
+// (by `at`, which a view of bitfields has without going through its proxy, as indexing does)
+function copyPlane<T>(src: {at(index: number): T | undefined}, width: number, height: number, srcStride: number, dstSize: number, put: (i: number, src: T) => void) {
 	for (let y = 0, j = 0; y < height; y++) {
 		for (let x = 0, i = y * srcStride; x < width; x++, i++, j += dstSize)
-			put(j, src[i]);
+			put(j, src.at(i)!);
 	}
 }
 
 export class DDS extends Image {
 	depth:	 number;
 
-	constructor(dds: bin.ReadType<typeof DDSSpec>, plane: PlaneName, public mips: bin.typedArray.TypedArray<any>[]) {
+	constructor(dds: bin.ReadType<typeof DDSSpec>, plane: PlaneName, public mips: bin.typedArray.TypedArray<any>[], private bytes?: number[]) {
 		const {width, height, caps2} = dds.header;
 		const type: Type = caps2.VOLUME				? '3d'
 			: caps2.CUBEMAP							? 'cube'
@@ -621,22 +666,39 @@ export class DDS extends Image {
 		const width		= mipSize(this.width, mip);
 		const depth		= this.type === '3d' ? mipSize(this.depth, mip) : this.depth;
 
+		// all the layers are each of the layers, one after another (block-compressed ones can't be taken as a single tall image)
+		if (this.type !== '3d' && depth > 1 && typeof options.layer !== 'number') {
+			const layers = await Promise.all(Array.from({length: this.depth}, (_, layer) => this.decode({...options, layer})));
+			return {plane: layers[0].plane, width, height: layers[0].height * depth, pixels: bin.typedArray.concatenate(layers.map(l => l.pixels))};
+		}
+
 		let plane0		= Object.keys(this.planes)[0] as PlaneName;
-		let height		= mipSize(this.height, mip) * depth;
 		let stride		= width;
 		let src			= this.mips[mip];
+		let	height		= mipSize(this.height, mip);
+		const block		= 'block' in src[0];
 
 		if (typeof options.layer == 'number') {
 			const layer = options.layer;
 			if (layer >= depth)
 				throw new Error(`Requested layer ${layer} exceeds image depth ${depth}`);
 			// a layer of this mip, in elements: pixels, or 4x4 blocks for a block-compressed format
-			height = mipSize(this.height, mip);
-			const layerSize = 'block' in src[0] ? ((width + 3) >> 2) * ((height + 3) >> 2) : width * height;
-			src = src.subarray(layer * layerSize, (layer + 1) * layerSize);
+			const layerSize = block ? ((width + 3) >> 2) * ((height + 3) >> 2) : width * height;
+			src		= src.subarray(layer * layerSize, (layer + 1) * layerSize);
+		} else {
+			height *= depth;
 		}
 
 		const numpixels = width * height;
+
+		// whole-byte channels are copied as bytes (the pixels are contiguous: only block-compressed ones have a stride)
+		if (this.bytes && (options.plane === 'RGBA' || options.plane === 'RGB')) {
+			if (src.length === numpixels) {
+				const channels = options.plane === 'RGBA' ? this.bytes : this.bytes.slice(0, 3);
+				return {plane: options.plane, width, height, pixels: swizzleBytes(new Uint8Array(src.buffer, src.byteOffset, src.byteLength), numpixels, src.byteLength / numpixels, channels)};
+			}
+		}
+
 		if (plane0 === 'I' && this.unpalette) {
 			const pixels = new Uint8Array(numpixels * 4);
 			for (let i = 0, j = 0; i < numpixels; i++, j += 4) {
@@ -646,7 +708,7 @@ export class DDS extends Image {
 			src		= pixels;
 			plane0	= 'RGB';
 
-		} else if ('block' in src[0]) {
+		} else if (block) {
 			src		= linearize(src, (width + 3) >> 2, (height + 3) >> 2);
 			stride	= (width + 3) & ~3;
 		}
@@ -707,6 +769,7 @@ export class DDS extends Image {
 		let block 	= 0;
 		let plane: PlaneName = 'RGBA';
 		let arrayType: bin.typedArray.TypedArrayConstructor<any> | undefined;
+		let bytes: number[] | undefined;
 
 		if (dxgiFormat) {
 			const {layoutName, type} = splitDxgiFormat(dxgiFormat);
@@ -720,6 +783,7 @@ export class DDS extends Image {
 				arrayType	= layout.array;
 				plane		= layout.plane;
 				block		= layoutName.startsWith('BC') ? 2 : 0;
+				bytes		= ByteChannels[layoutName];
 				if (type === 'FLOAT')
 					arrayType = (floatArrayTypes as any)[layoutName] ?? arrayType;
 			}
@@ -733,6 +797,10 @@ export class DDS extends Image {
 				dds.header.ddspf.ABitMask
 			));
 			plane = (fmtflags.RGB ? 'RGB' : fmtflags.YUV ? 'YCbCr' : fmtflags.LUMINANCE ? 'Y' : fmtflags.ALPHAONLY ? 'A' : '?') + (fmtflags.ALPHA ? 'A' : '') as PlaneName;
+			if (fmtflags.RGB) {
+				const {RGBBitCount, RBitMask, GBitMask, BBitMask, ABitMask} = dds.header.ddspf;
+				bytes = maskBytes(RGBBitCount, [RBitMask, GBitMask, BBitMask, ABitMask]);
+			}
 		}
 			
 		if (!arrayType)
@@ -774,9 +842,10 @@ export class DDS extends Image {
 						const h = mipSize(height, block + i);
 
 						if (i === 0 && flags.PITCH && pitch != w * bpp) {
-							mips[0] = arrayType.from(bin.typedArray.concatenate(Array.from({ length: h }, (_, y) =>
+							const rows = arrayType.from(bin.typedArray.concatenate(Array.from({ length: h }, (_, y) =>
 								new Uint8Array(body.buffer, offset + y * pitch, w * bpp)
 							)));
+							mips[0] = mips[0] ? bin.typedArray.concatenate([mips[0], rows]) : rows;
 							offset += h * pitch;
 						} else {
 							const pixels = new arrayType(body.buffer, offset, w * h);
@@ -792,19 +861,27 @@ export class DDS extends Image {
 		} catch(e) {
 			console.log(e);
 		}
-		return new DDS(dds, plane, mips);
+		return new DDS(dds, plane, mips, bytes);
 	}
 
 	// An uncompressed DDS (no mips) of the image's colour as R8G8B8A8, its alpha marked if any layer has it: a cube's faces
 	// and a volume's slices under the legacy header, an array's layers (which that can't express) under DX10's. Always 32
 	// bits: no 24-bit layout is read both by DirectX (blue first) and by macOS (red first)
 	static async save(image: Image): Promise<Uint8Array> {
-		const count		= image.depth ?? 1;
 		const cube		= image.type === 'cube';
 		const volume	= image.type === '3d';
+		const count		= image.depth || (cube ? 6 : 1);
 		const array		= count > 1 && !cube && !volume;
-		const layers	= await Promise.all(Array.from({length: count}, (_, layer) => saveable(image, ['RGBA'], {layer})));
-		const alpha		= Array.from({length: count}, (_, layer) => ownPlane(image, layer)).some(p => p.endsWith('A'));
+		let layers;
+		if (cube && !image.depth && image.height % 6 === 0) {
+			const whole	= await saveable(image, ['RGBA'], {canvas: true});
+			const face	= whole.height / 6;
+			const size	= whole.width * face * 4;
+			layers		= Array.from({length: 6}, (_, i) => ({...whole, height: face, pixels: whole.pixels.subarray(i * size, (i + 1) * size)}));
+		} else {
+			layers		= await Promise.all(Array.from({length: count}, (_, layer) => saveable(image, ['RGBA'], {layer, canvas: true})));
+		}
+		const alpha		= Array.from({length: count}, (_, layer) => ownPlane(image, layer)).some(p => p.endsWith('A')) || (count > 1 && Array.from({length: count}, (_, layer) => image.getLayer(layer)).some(l => l && (l.width !== image.width || l.height !== image.height || (l as LayerImage).left || (l as LayerImage).top)));
 		const {width, height} = layers[0];
 
 		const s = new bin.growingStream();

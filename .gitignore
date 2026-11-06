@@ -3,3 +3,5 @@ dist
 scripts/transform.ts
 *.tgz
 *.tsbuildinfo
+assistant/
+esm
