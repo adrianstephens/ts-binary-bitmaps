@@ -137,7 +137,7 @@ class SOS extends bin.Class(JPGblock({
 		const dcMap		= new Map<number, HuffTable>();
 		const acMap		= new Map<number, HuffTable>();
 
-		const segments	= s.obj.obj as bin.ReadType<typeof JPEGSegment>[];
+		const segments	= s.parent() as bin.ReadType<typeof JPEGSegment>[];
 		for (const seg of segments) {
 			switch (seg.marker) {
 				case JPEGMarker.SOF0:

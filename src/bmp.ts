@@ -59,13 +59,13 @@ const BMPSpec = {
 	),
 
 	pixels: bin.Offset(s => s.obj.dataOffset, bin.Array(s => Math.abs(s.obj.header.height),
-		bin.Aligned(4, bin.Switch(s => s.obj.obj.header.bitsPerPixel, {
-			1:	bin.Buffer(s => s.obj.obj.header.width, Uint1Array),
-			4:	bin.Buffer(s => s.obj.obj.header.width, Uint4Array),
-			8:	bin.Buffer(s => s.obj.obj.header.width, Uint8Array),
-			16: bin.Buffer(s => s.obj.obj.header.width, Pixel16Array),
-			24: bin.Buffer(s => s.obj.obj.header.width, Pixel24Array),
-			32: bin.Buffer(s => s.obj.obj.header.width, Pixel32Array),
+		bin.Aligned(4, bin.Switch(s => s.parent().header.bitsPerPixel, {
+			1:	bin.Buffer(s => s.parent().header.width, Uint1Array),
+			4:	bin.Buffer(s => s.parent().header.width, Uint4Array),
+			8:	bin.Buffer(s => s.parent().header.width, Uint8Array),
+			16: bin.Buffer(s => s.parent().header.width, Pixel16Array),
+			24: bin.Buffer(s => s.parent().header.width, Pixel24Array),
+			32: bin.Buffer(s => s.parent().header.width, Pixel32Array),
 		}))
 	)),
 };

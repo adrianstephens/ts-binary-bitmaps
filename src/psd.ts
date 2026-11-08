@@ -303,7 +303,7 @@ const prediction = {
 // PackBits rows, each as long as the width, as the data of a channel: the byte count of every row, then the rows
 const RLERows: bin.TypeT<Uint8Array> = {
 	get: s => {
-		const {width, height} = s.obj.obj;
+		const {width, height} = s.parent();
 		const lengths = bin.Buffer(height, bin.typedArray.Uint16be).get(s);
 		return bin.typedArray.concatenate(Array.from(lengths, length => {
 			const row = rleDecode(bin.Buffer(length).get(s), 1, width, b => b < 128 ? -(b + 1) : b > 128 ? 257 - b : 0);
@@ -313,7 +313,7 @@ const RLERows: bin.TypeT<Uint8Array> = {
 		}));
 	},
 	put: (s, v) => {
-		const {width, height} = s.obj.obj;
+		const {width, height} = s.parent();
 		const rows = Array.from({length: height}, (_, y) => rleEncode(v.subarray(y * width, (y + 1) * width), 1, width, n => 257 - n));
 		bin.Buffer(height, bin.typedArray.Uint16be).put(s, new bin.typedArray.Uint16be(rows.map(r => r.length)));
 		rows.forEach(r => s.write_view(r));
@@ -322,19 +322,19 @@ const RLERows: bin.TypeT<Uint8Array> = {
 
 const Pixels = bin.Switch(bin.as(u16, bin.EnumString(Compression)), {
 	Raw: {
-		channelData: bin.FuncType(s => bin.Buffer(s => s.obj.obj.width * s.obj.obj.height,  bin.typedArray.Uint(s.obj.obj.depth)))
+		channelData: bin.FuncType(s => bin.Buffer(s => s.parent().width * s.parent().height,  bin.typedArray.Uint(s.parent().depth)))
 	},
 	RLE: {
 		channelData: RLERows
 	},
 	Zip: {
 		channelData: bin.as(bin.Remainder, readCompressed(
-			bin.FuncType(s => bin.Buffer(s => s.obj.obj.width * s.obj.obj.height,  bin.typedArray.Uint(s.obj.obj.depth)))
+			bin.FuncType(s => bin.Buffer(s => s.parent().width * s.parent().height,  bin.typedArray.Uint(s.parent().depth)))
 		))
 	},
 	ZipPrediction: {
 		channelData: bin.as(bin.Remainder, readCompressed(
-			bin.as(bin.FuncType(s => bin.Buffer(s => s.obj.obj.width * s.obj.obj.height,  bin.typedArray.Uint(s.obj.obj.depth))), prediction)
+			bin.as(bin.FuncType(s => bin.Buffer(s => s.parent().width * s.parent().height,  bin.typedArray.Uint(s.parent().depth))), prediction)
 		))
 	},
 }, (value: any) => (value.compression ?? "RLE") as keyof typeof Compression);
