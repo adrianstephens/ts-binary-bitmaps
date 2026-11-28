@@ -43,46 +43,29 @@ class HuffTable extends bin.Class({
 	counts:	bin.Buffer(16),
 	values:	bin.Buffer(s => s.obj.counts.reduce((a: number, b: number) => a + b, 0)),
 }) {
-	table: number[][] = [];
-	codes?:	Map<number, {code: number, length: number}>;
+	lengths	= new Uint8Array(256);	// each value's code's
+	code:	bin.bit.PrefixCode;
 
 	constructor(s: bin.stream | {id: number, cls: number, freq: number[]}) {
 		if (s instanceof bin._stream) {
 			super(s);
 		} else {
-			const {counts, values} = makeHuffman(s.freq);
-			super({id: s.id, cls: s.cls, counts: Uint8Array.from(counts.slice(1, 17)), values: Uint8Array.from(values)});
+			// with a symbol of its own besides (0, the others moved up one), so that no code is all 1s, as JPEG has it
+			const lengths	= bin.bit.codeLengths([1, ...s.freq], 16).subarray(1);
+			const values	= Array.from(lengths, (len, v) => len ? v : -1).filter(v => v >= 0).sort((a, b) => lengths[a] - lengths[b]);
+			super({id: s.id, cls: s.cls, counts: Uint8Array.from({length: 16}, (_, i) => values.filter(v => lengths[v] === i + 1).length), values: Uint8Array.from(values)});
 		}
-
-		for (let len = 0, code = 0, k = 0; len < 16; len++) {
-			const table = [];
-			for (let i = 0; i < this.counts[len]; i++)
-				table[code++] = this.values[k++];
-			this.table[len] = table;
-			code <<= 1;
-		}
+		let k = 0;
+		this.counts.forEach((n: number, i: number) => {
+			for (; n--; k++)
+				this.lengths[this.values[k]] = i + 1;
+		});
+		this.code = new bin.bit.PrefixCode(this.lengths, true, this.values);
 	}
 
-	read(readBits: (n: number) => number) {
-		let code = 0;
-		for (let len = 0; len < 16; len++) {
-			code = (code << 1) | readBits(1);
-			const v = this.table[len][code];
-			if (v !== undefined)
-				return v;
-		}
-		throw new Error('Invalid JPEG Huffman code');
-	};
-
-	lookup(symbol: number) {
-		if (!this.codes) {
-			this.codes		= new Map<number, {code: number, length: number}>();
-			for (let length = 1, code = 0, k = 0; length <= 16; length++, code <<= 1) {
-				for (let i = 0; i < this.counts[length - 1]; i++)
-					this.codes.set(this.values[k++], {code: code++, length});
-			}
-		}
-		return this.codes.get(symbol);
+	// each value's code, to write
+	codes() {
+		return bin.bit.canonicalCodes(this.lengths, true, this.values);
 	}
 }
 
@@ -263,40 +246,49 @@ interface DecodeComponent {
 	blocks:	Uint8Array;
 }
 
-function decodeScan(components: DecodeComponent[], scan: Uint8Array, mcus: number, restartInterval: number) {
-	let p			= 0;
-	let bitBuf		= 0;
-	let bitLen		= 0;
-
-	const readByte = () => {
-		while (p < scan.length) {
-			const b = scan[p++];
-			if (b !== 0xFF)
-				return b;
-
-			if (p >= scan.length)
-				return -1;
-
+// The scan's entropy-coded bytes without the 0 stuffed after each 0xFF, up to the marker that ends them, and where each
+// restart marker was in them
+function unstuff(scan: Uint8Array) {
+	const data = new Uint8Array(scan.length), restarts: number[] = [];
+	let n = 0;
+	for (let p = 0; p < scan.length;) {
+		const b = scan[p++];
+		if (b !== 0xFF) {
+			data[n++] = b;
+		} else {
+			while (scan[p] === 0xFF)
+				p++;
 			const m = scan[p++];
-			if (m === 0x00)
-				return 0xFF;
-
-			throw new Error(`Unexpected JPEG marker in entropy data 0x${m.toString(16)}`);
+			if (m === 0x00) {
+				data[n++] = 0xFF;
+			} else if ((m & 0xF8) === JPEGMarker.RST0) {
+				const expected = JPEGMarker.RST0 + (restarts.length & 7);
+				if (m !== expected)
+					throw new Error(`Expected JPEG restart marker 0x${expected.toString(16)}, got 0x${m.toString(16)}`);
+				restarts.push(n);
+			} else {
+				break;
+			}
 		}
-		return -1;
-	};
+	}
+	return {data: data.subarray(0, n), restarts};
+}
 
-	const readBits = (n: number) => {
-		while (bitLen < n) {
-			const b = readByte();
-			if (b < 0)
-				throw new Error('Unexpected end of JPEG scan data');
-			bitBuf = (bitBuf << 8) | b;
-			bitLen += 8;
-		}
-		bitLen -= n;
-		return (bitBuf >> bitLen) & ((1 << n) - 1);
-	};
+// 0 after each 0xFF, which would otherwise begin a marker
+function stuff(data: Uint8Array) {
+	const out = new Uint8Array(data.length + data.reduce((n, b) => b === 0xFF ? n + 1 : n, 0));
+	let o = 0;
+	for (const b of data) {
+		out[o++] = b;
+		if (b === 0xFF)
+			out[o++] = 0;
+	}
+	return out;
+}
+
+function decodeScan(components: DecodeComponent[], scan: Uint8Array, mcus: number, restartInterval: number) {
+	const {data, restarts} = unstuff(scan);
+	const s = new bin.bit.stream(data, true);
 
 	function receiveExtend(v: number, n: number) {
 		if (!n)
@@ -310,18 +302,18 @@ function decodeScan(components: DecodeComponent[], scan: Uint8Array, mcus: numbe
 		for (const c of components) {
 			for (let i = 0; i < c.n; i++) {
 				block.fill(0);
-				const dcLen = c.dc.read(readBits);
-				c.pred += receiveExtend(readBits(dcLen), dcLen);
+				const dcLen = c.dc.code.read(s);
+				c.pred += receiveExtend(s.getBits(dcLen), dcLen);
 				block[0] = c.pred * c.q[0];
 
-				for (let k = 1, rs; k < 64 && (rs = c.ac.read(readBits));) {
+				for (let k = 1, rs; k < 64 && (rs = c.ac.code.read(s));) {
 					if (rs === 0xF0) {
 						k += 16;
 					} else {
 						k += rs >> 4;
 						if (k < 64) {
 							const acLen = rs & 0x0F;
-							block[zigzag[k]] = receiveExtend(readBits(acLen), acLen) * c.q[k];
+							block[zigzag[k]] = receiveExtend(s.getBits(acLen), acLen) * c.q[k];
 							k++;
 						}
 					}
@@ -332,21 +324,11 @@ function decodeScan(components: DecodeComponent[], scan: Uint8Array, mcus: numbe
 		}
 
 		if (restartInterval && (mi + 1) < mcus && (mi + 1) % restartInterval === 0) {
-			bitBuf = 0;
-			bitLen = 0;
+			s.align(8);
+			if (s.tell() !== restarts[(mi + 1) / restartInterval - 1] * 8)
+				throw new Error('Missing JPEG restart marker');
 			for (const c of components)
 				c.pred = 0;
-
-			const p0 = p;
-			while (p < scan.length && scan[p] === 0xFF)
-				p++;
-			if (p0 === p || p >= scan.length)
-				throw new Error('Missing JPEG restart marker');
-
-			const marker	= scan[p++];
-			const expected	= JPEGMarker.RST0 + ((mi / restartInterval) & 7);
-			if (marker !== expected)
-				throw new Error(`Expected JPEG restart marker 0x${expected.toString(16)}, got 0x${marker.toString(16)}`);
 		}
 	}
 }
@@ -441,53 +423,6 @@ function codeBlocks(blocks: {component: number, coef: Int16Array}[], emit: (tabl
 	}
 }
 
-function makeHuffman(freq: number[]) {
-	const f		= [...freq, 1];
-	const size	= Array<number>(257).fill(0);
-	const next	= Array<number>(257).fill(-1);
-	for (;;) {
-		let c1 = -1, c2 = -1;
-		for (let i = 0; i < 257; i++) {
-			if (f[i] && (c1 < 0 || f[i] <= f[c1]))
-				c1 = i;
-		}
-		for (let i = 0; i < 257; i++) {
-			if (f[i] && i !== c1 && (c2 < 0 || f[i] <= f[c2]))
-				c2 = i;
-		}
-		if (c2 < 0)
-			break;
-		f[c1] += f[c2];
-		f[c2] = 0;
-		for (size[c1]++; next[c1] >= 0; size[c1]++)
-			c1 = next[c1];
-		next[c1] = c2;
-		for (size[c2]++; next[c2] >= 0; size[c2]++)
-			c2 = next[c2];
-	}
-
-	const counts = Array<number>(33).fill(0);
-	size.forEach(n => n && counts[n]++);
-	for (let i = 32; i > 16; i--) {
-		while (counts[i]) {
-			let j = i - 2;
-			while (!counts[j])
-				j--;
-			counts[i] -= 2;
-			counts[i - 1]++;
-			counts[j + 1] += 2;
-			counts[j]--;
-		}
-	}
-	let longest = 16;
-	while (!counts[longest])
-		longest--;
-	counts[longest]--;
-
-	const values	= Array.from({length: 32}, (_, n) => size.flatMap((s, sym) => s === n + 1 && sym < 256 ? [sym] : [])).flat();
-	return {counts, values};
-}
-
 //-----------------------------------------------------------------------------
 // JPEG
 //-----------------------------------------------------------------------------
@@ -541,28 +476,25 @@ export class JPEG extends Image {
 		for (const c of sof.components) {
 			const width		= Math.ceil(sof.width * c.h / sof.maxH);
 			const height	= Math.ceil(sof.height * c.v / sof.maxV);
-			this.planes[['Y','Cb','Cr'][c.id - minId] as PlaneName] = {
-				width, height,
-				getPixels: async (_options) => {
-					const out = new Uint8Array(width * height);
-					const blockX1 = Math.ceil(width / 8);
-					const blockY1 = Math.ceil(height / 8);
+			this.planes[['Y','Cb','Cr'][c.id - minId] as PlaneName] = {width, height, getPixels: async () => {
+				const out = new Uint8Array(width * height);
+				const blockX1 = Math.ceil(width / 8);
+				const blockY1 = Math.ceil(height / 8);
 
-					for (let by = 0; by < blockY1; by++) {
-						const mcuY = Math.floor(by / c.v) * mcusStride * c.n + (by % c.v) * c.h;
-						for (let bx = 0; bx < blockX1; bx++) {
-							const block = c.blocks.subarray((mcuY + (Math.floor(bx / c.h) * c.n + bx % c.h) << 6));
-							const blockX = bx << 3;
-							const blockY = by << 3;
-							const py1 = Math.min(height - blockY, 8);
-							const px1 = Math.min(width - blockX, 8);
-							for (let py = 0; py < py1; py++)
-								out.set(block.subarray(py << 3, (py << 3) + px1), (blockY + py) * width + blockX);
-						}
+				for (let by = 0; by < blockY1; by++) {
+					const mcuY = Math.floor(by / c.v) * mcusStride * c.n + (by % c.v) * c.h;
+					for (let bx = 0; bx < blockX1; bx++) {
+						const block = c.blocks.subarray((mcuY + (Math.floor(bx / c.h) * c.n + bx % c.h) << 6));
+						const blockX = bx << 3;
+						const blockY = by << 3;
+						const py1 = Math.min(height - blockY, 8);
+						const px1 = Math.min(width - blockX, 8);
+						for (let py = 0; py < py1; py++)
+							out.set(block.subarray(py << 3, (py << 3) + px1), (blockY + py) * width + blockX);
 					}
-					return out;
 				}
-			};
+				return out;
+			}};
 		}
 	}
 
@@ -608,28 +540,14 @@ export class JPEG extends Image {
 		const freq		= Array.from({length: components.length > 1 ? 4 : 2}, () => Array<number>(256).fill(0));
 		codeBlocks(blocks, (table, symbol) => freq[table][symbol]++);
 		const tables	= freq.map((freq, i) => new HuffTable({id: i >> 1, cls: i & 1, freq}));
+		const codes		= tables.map(t => t.codes());
 
-		const data: number[] = [];
-		let acc = 0, accBits = 0;
-		const put = (bits: number, size: number) => {
-			acc = (acc << size) | bits;
-			for (accBits += size; accBits >= 8; accBits -= 8) {
-				const byte = (acc >>> (accBits - 8)) & 255;
-				data.push(byte);
-				if (byte === 0xFF)
-					data.push(0);
-			}
-			acc &= (1 << accBits) - 1;
-		};
-
+		const bits = new bin.bit.growingStream(true);
 		codeBlocks(blocks, (table, symbol, value) => {
-			const {code, length} = tables[table].lookup(symbol)!;
-			put(code, length);
-			put(extraBits(value), magnitude(value));
+			bits.putBits(codes[table][symbol], tables[table].lengths[symbol]);
+			bits.putBits(extraBits(value), magnitude(value));
 		});
-		
-		if (accBits)
-			put((1 << (8 - accBits)) - 1, 8 - accBits);
+		bits.putBits(0xff, -bits.tell() & 7);	// the last byte filled with 1s
 
 		const s			= new bin.growingStream();
 		bin.writen(s, JPEGSegment, [
@@ -640,7 +558,7 @@ export class JPEG extends Image {
 			{marker: JPEGMarker.DHT,	array: tables},
 			{marker: JPEGMarker.SOS,	components: components.map((_, i) => ({id: i + 1, dc: i ? 1 : 0, ac: i ? 1 : 0})), specStart: 0, specEnd: 63, approx: 0},
 		]);
-		bin.write(s, bin.Remainder, Uint8Array.from(data));
+		bin.write(s, bin.Remainder, stuff(bits.terminate()));
 		bin.write(s, JPEGSegment, {marker: JPEGMarker.EOI});
 		return s.terminate();
 	}

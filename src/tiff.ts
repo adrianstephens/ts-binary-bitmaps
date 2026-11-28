@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, Result, PlaneName, to255, clamp8, greyToRgb, putRgb, labToRgb, cmykToRgb, convertInterleaved, convertPlanes, fillChannel, getPixels, saveable, lzwEncode, lzwDecode, rleDecode, type Samples} from './common.js';
+import {Image, Options, Result, PlaneName, to255, clamp8, readSamples, unpredict, sampleMax, toArray, greyToRgb, putRgb, labToRgb, cmykToRgb, convertInterleaved, convertPlanes, fillChannel, getPixels, saveable, lzwEncode, lzwDecode, rleDecode, type Samples} from './common.js';
 import { JPEG } from './jpeg.js';
 
 const u8 = bin.UINT8;
@@ -101,13 +101,14 @@ const TIFFTag = {
 	Software:					{tag: 0x0131, default: '' as string},
 	DateTime:					{tag: 0x0132, default: '' as string},
 	Artist:						{tag: 0x013b, default: '' as string},
+	Predictor:					{tag: 0x013d, default: 1 as number},
 	ColorMap:					{tag: 0x0140, default: undefined as number[] | undefined},
 	TileWidth:					{tag: 0x0142, default: 0 as number},
 	TileLength:					{tag: 0x0143, default: 0 as number},
 	TileOffsets:				{tag: 0x0144, default: [] as number[]},
 	TileByteCounts:				{tag: 0x0145, default: [] as number[]},
 	ExtraSamples:				{tag: 0x0152, default: TIFFExtraSamples.Unspecified as Values<typeof TIFFExtraSamples>},
-	SampleFormat:				{tag: 0x0153, default: TIFFSampleFormat.UInt as Values<typeof TIFFSampleFormat>},
+	SampleFormat:				{tag: 0x0153, default: [TIFFSampleFormat.UInt] as Values<typeof TIFFSampleFormat>[]},
 	JPEGTables:					{tag: 0x015b, default: undefined as Uint8Array | undefined},
 	YCbCrCoefficients:			{tag: 0x0211, default: undefined as number[] | undefined},
 	YCbCrSubSampling:			{tag: 0x0212, default: [2, 2] as number[]},
@@ -193,14 +194,14 @@ const TIFFSpec = {
 // decompression
 //-----------------------------------------------------------------------------
 
-function chunkGetter(data: Uint8Array, tags: Tags): (bitsPerPixel: number, plane: number) => Promise<Uint8Array> {
+function chunkGetter(data: Uint8Array, tags: Tags, be: boolean): (bitsPerPixel: number, plane: number) => Promise<Uint8Array> {
 	let decompress: (data: Uint8Array, expectedBytes: number) => Promise<Uint8Array>;
 	switch (tags.Compression) {
 		case TIFFCompression.None: 			decompress = async data => data; break;
 		case TIFFCompression.PackBits:		decompress = async (data, expectedBytes) => rleDecode(data, 1, expectedBytes, b => b < 128 ? -(b + 1) : b > 128 ? 257 - b : 0); break;
 		case TIFFCompression.LZW:			decompress = async (data, expectedBytes) => lzwDecode(data, 8, true, expectedBytes); break;
-		case TIFFCompression.Deflate:		decompress = async data => bin.decompress('deflate-raw')(data); break;
-		case TIFFCompression.AdobeDeflate:	decompress = async data => bin.decompress('deflate-raw')(data); break;
+		case TIFFCompression.Deflate:		decompress = async data => bin.decompress('deflate')(data); break;
+		case TIFFCompression.AdobeDeflate:	decompress = async data => bin.decompress('deflate')(data); break;
 		case TIFFCompression.JPEG: {
 			const tables = tags.JPEGTables;
 			decompress = async data => {
@@ -214,7 +215,11 @@ function chunkGetter(data: Uint8Array, tags: Tags): (bitsPerPixel: number, plane
 			throw new Error(`Unsupported TIFF compression: ${tags.Compression}`);
 	}
 
-	const width = tags.ImageWidth, height = tags.ImageLength;
+	const width = tags.ImageWidth, height = tags.ImageLength, bits = tags.BitsPerSample[0];
+	const decode = async (data: Uint8Array, rowBytes: number, rows: number, bitsPerPixel: number) => {
+		const decoded = await decompress(data, rowBytes * rows);
+		return tags.Predictor === 1 ? decoded : unpredict(tags.Predictor, decoded.slice(), rowBytes, bitsPerPixel / bits, bits, be);
+	};
 
 	return tags.TileOffsets.length
 		? async (bitsPerPixel, plane) => {
@@ -226,13 +231,13 @@ function chunkGetter(data: Uint8Array, tags: Tags): (bitsPerPixel: number, plane
 			const tilesY			= Math.ceil(height / tags.TileLength);
 			for (let ty = 0; ty < tilesY; ty++) {
 				for (let tx = 0; tx < tilesX; tx++) {
-					const idx		= (plane * tilesY + ty * tilesX) + tx;
-					const decoded	= await decompress(data.subarray(tileOffsets[idx], tileOffsets[idx] + tags.TileByteCounts[idx]), tileRowBytes * tags.TileLength);
+					const idx		= (plane * tilesY + ty) * tilesX + tx;
+					const decoded	= await decode(data.subarray(tileOffsets[idx], tileOffsets[idx] + tags.TileByteCounts[idx]), tileRowBytes, tags.TileLength, bitsPerPixel);
 					const rows		= Math.min(tags.TileLength, height - ty * tags.TileLength);
 					for (let row = 0; row < rows; row++) {
 						const cols		= Math.min(tags.TileWidth, width - tx * tags.TileWidth);
 						const colBytes	= ((cols * bitsPerPixel) + 7) >> 3;
-						const dstY		= plane * height + ty * tags.TileLength + row;
+						const dstY		= ty * tags.TileLength + row;
 						raw.set(decoded.subarray(row * tileRowBytes, row * tileRowBytes + colBytes), dstY * rowBytes + tx * tileRowBytes);
 					}
 				}
@@ -247,7 +252,7 @@ function chunkGetter(data: Uint8Array, tags: Tags): (bitsPerPixel: number, plane
 			for (let sy = 0; sy < stripsPerPlane; sy++) {
 				const idx		= plane * stripsPerPlane + sy;
 				const rows		= Math.min(rowsPerStrip, height - sy * rowsPerStrip);
-				const decoded	= await decompress(data.subarray(tags.StripOffsets[idx], tags.StripOffsets[idx] + tags.StripByteCounts[idx]), rowBytes * rows);
+				const decoded	= await decode(data.subarray(tags.StripOffsets[idx], tags.StripOffsets[idx] + tags.StripByteCounts[idx]), rowBytes, rows, bitsPerPixel);
 				raw.set(decoded.subarray(0, rows * rowBytes), sy * rowsPerStrip * rowBytes);
 			}
 			return raw;
@@ -339,7 +344,7 @@ const STRIP_BYTES = 8192;
 export class TIFF extends Image {
 	toRgb?: (options: Options) => Promise<Result>;
 
-	constructor(data: Uint8Array, tags: Tags) {
+	constructor(data: Uint8Array, tags: Tags, be: boolean) {
 		const width = tags.ImageWidth, height = tags.ImageLength;
 		super('2d', width, height);
 
@@ -352,12 +357,19 @@ export class TIFF extends Image {
 			];
 		}
 
-		const aget = chunkGetter(data, tags);
+		const aget = chunkGetter(data, tags, be);
 
 		const bitsPerSample		= tags.BitsPerSample[0];
 		const samplesPerPixel	= tags.SamplesPerPixel;
-		const arrayType			= bin.typedArray.BitFields(to255(bitsPerSample));
 		const numPixels			= width * height;
+		const float				= tags.SampleFormat[0] === TIFFSampleFormat.Float;
+		if (tags.SampleFormat[0] === TIFFSampleFormat.Int)
+			throw new Error('Unsupported TIFF signed samples');
+		// samples under 8 bits are scaled to bytes; 16-bit kept, wider and float ones as floats
+		const narrow			= bitsPerSample < 8 && bin.typedArray.BitFields(to255(bitsPerSample));
+		const samples			= (raw: Uint8Array, count: number) => narrow ? new Uint8Array(new narrow(raw.buffer, raw.byteOffset, count)) : readSamples(raw, count, bitsPerSample, float, be);
+		const array				= float || bitsPerSample > 16 ? Float32Array : bitsPerSample === 16 ? Uint16Array : undefined;
+		const linear			= float || undefined;
 		const photometric		= tags.PhotometricInterpretation;
 
 		let toRgb: ((pixels: Samples, i: number, ...args: number[]) => void) | undefined;
@@ -395,9 +407,9 @@ export class TIFF extends Image {
 
 		if (photometric == TIFFPhotometric.WhiteIsZero) {
 			const araw = aget(bitsPerSample, 0);
-			this.planes.Y = {width, height, getPixels: async () => {
-				const raw	= await araw;
-		        return Uint8Array.from(new arrayType(raw.buffer, raw.byteOffset, numPixels), v => 255 - v);
+			this.planes.Y = {width, height, array, linear, getPixels: async () => {
+				const y = samples(await araw, numPixels), max = sampleMax(y);
+				return y.map(v => max - v);
 			}};
 			
 		} else if (tags.PlanarConfiguration === TIFFPlanarConfig.Planar) {
@@ -405,19 +417,13 @@ export class TIFF extends Image {
 
 			for (let plane = 0; plane < samplesPerPixel; plane++) {
 				const araw = aget(bitsPerSample, plane);
-				this.planes[planeNames[plane]] = {width, height, getPixels: async () => {
-					const raw	= await araw;
-					return new Uint8Array(new arrayType(raw.buffer, raw.byteOffset, numPixels));
-				}};
+				this.planes[planeNames[plane]] = {width, height, array, linear, getPixels: async () => samples(await araw, numPixels)};
 			}
 			this.toRgb = async (options: Options) => convertPlanes(options.plane, Object.values(this.planes), width, height, options.plane === 'RGBA' ? 4 : 3, options, toRgb!);
 
 		} else {
 			const araw	= aget(samplesPerPixel * bitsPerSample, 0);
-			const plane = {width, height, getPixels: async () => {
-				const raw	= await araw;
-				return new Uint8Array(new arrayType(raw.buffer, raw.byteOffset, numPixels * samplesPerPixel));
-			}};
+			const plane = {width, height, array, linear, getPixels: async () => samples(await araw, numPixels * samplesPerPixel)};
 			this.planes[planeName] = plane;
 			this.toRgb = async (options: Options) => convertInterleaved(options.plane, plane, options.plane === 'RGBA' ? 4 : 3, options, toRgb!);
 		}
@@ -428,7 +434,7 @@ export class TIFF extends Image {
 			const result = await this.toRgb(options);
 			if (options.plane === 'RGBA')
 				fillChannel(result, 4, Object.keys(this.planes).some(n => n.endsWith('A')) ? (await getPixels(this, {...options, plane: 'A'})).pixels : 255, 3);
-			return result;
+			return toArray(result, options.array);
 		}
 		return super.getPixels(options);
 	}
@@ -442,7 +448,7 @@ export class TIFF extends Image {
 
 		const images: TIFF[] = [];
 		for (let ifd = tiff.ifd; ifd; ifd = ifd.next as typeof ifd)
-			images.push(new TIFF(data, {...defaultTags, ...ifd.entries}));
+			images.push(new TIFF(data, {...defaultTags, ...ifd.entries}, data[0] === 0x4D));
 
 		if (images.length === 1)
 			return images[0];
@@ -450,16 +456,18 @@ export class TIFF extends Image {
 		return new TIFFMulti(images);
 	}
 
-	// A little-endian TIFF of the image as it is (its palette indices, grey or colour, with alpha if it has any), a page
-	// for each of its layers, its strips LZW coded
+	// A little-endian TIFF of the image as it is (its palette indices, grey or colour, with alpha if it has any; 16-bit
+	// where it has more than 8, floats where it is linear), a page for each of its layers, its strips LZW coded
 	static async save(image: Image): Promise<Uint8Array> {
 		const parts: Uint8Array[]	= [];
 		const ifds: {at: number, bytes: Uint8Array, count: number}[] = [];
 		let at = 8;
 		for (let layer = 0; layer < (image.depth ?? 1); layer++) {
-			const {plane, width, height, pixels, palette} = await saveable(image, ['I', 'Y', 'YA', 'RGB', 'RGBA'], {layer});
-			const samples	= pixels.length / (width * height);
-			const rowBytes	= width * samples;
+			const {plane, width, height, pixels: samples, palette} = await saveable(image, ['I', 'Y', 'YA', 'RGB', 'RGBA'], {layer: image.depth ? layer : undefined, deep: true, float: true});
+			const float		= samples instanceof Float32Array, bits = samples.BYTES_PER_ELEMENT * 8;
+			const pixels	= samples instanceof Uint8Array ? samples : littleEndian(samples);
+			const channels	= samples.length / (width * height);
+			const rowBytes	= width * channels * bits / 8;
 			const rows		= Math.max(1, Math.floor(STRIP_BYTES / rowBytes));
 			const strips	= Array.from({length: Math.ceil(height / rows)}, (_, i) => lzwEncode(pixels.subarray(i * rows * rowBytes, (i + 1) * rows * rowBytes), 8, true));
 			const offsets	= strips.map(strip => (at += strip.length) - strip.length);
@@ -472,11 +480,11 @@ export class TIFF extends Image {
 			const fields: Field[] = [
 				{tag: TIFFTag.ImageWidth.tag,				type: TIFFFieldType.LONG,		values: [width]},
 				{tag: TIFFTag.ImageLength.tag,				type: TIFFFieldType.LONG,		values: [height]},
-				{tag: TIFFTag.BitsPerSample.tag,			type: TIFFFieldType.SHORT,		values: Array(samples).fill(8)},
+				{tag: TIFFTag.BitsPerSample.tag,			type: TIFFFieldType.SHORT,		values: Array(channels).fill(bits)},
 				{tag: TIFFTag.Compression.tag,				type: TIFFFieldType.SHORT,		values: [TIFFCompression.LZW]},
 				{tag: TIFFTag.PhotometricInterpretation.tag,type: TIFFFieldType.SHORT,		values: [plane === 'I' ? TIFFPhotometric.Palette : plane === 'RGB' || plane === 'RGBA' ? TIFFPhotometric.RGB : TIFFPhotometric.BlackIsZero]},
 				{tag: TIFFTag.StripOffsets.tag,				type: TIFFFieldType.LONG,		values: offsets},
-				{tag: TIFFTag.SamplesPerPixel.tag,			type: TIFFFieldType.SHORT,		values: [samples]},
+				{tag: TIFFTag.SamplesPerPixel.tag,			type: TIFFFieldType.SHORT,		values: [channels]},
 				{tag: TIFFTag.RowsPerStrip.tag,				type: TIFFFieldType.LONG,		values: [rows]},
 				{tag: TIFFTag.StripByteCounts.tag,			type: TIFFFieldType.LONG,		values: strips.map(strip => strip.length)},
 				{tag: TIFFTag.XResolution.tag,				type: TIFFFieldType.RATIONAL,	values: [72]},
@@ -484,6 +492,7 @@ export class TIFF extends Image {
 				{tag: TIFFTag.ResolutionUnit.tag,			type: TIFFFieldType.SHORT,		values: [TIFFResolutionUnit.Inch]},
 				...palette ? [{tag: TIFFTag.ColorMap.tag,	type: TIFFFieldType.SHORT,		values: [0, 1, 2].flatMap(k => Array.from({length: 256}, (_, i) => (palette[i]?.[k] ?? 0) * 257))}] : [],
 				...plane.endsWith('A') ? [{tag: TIFFTag.ExtraSamples.tag, type: TIFFFieldType.SHORT, values: [TIFFExtraSamples.UnassociatedAlpha]}] : [],
+				...float ? [{tag: TIFFTag.SampleFormat.tag, type: TIFFFieldType.SHORT, values: Array(channels).fill(TIFFSampleFormat.Float)}] : [],
 			];
 			const bytes = ifdBytes(fields, at);
 			ifds.push({at, bytes, count: fields.length});
@@ -498,6 +507,13 @@ export class TIFF extends Image {
 		new DataView(header.buffer).setUint32(4, ifds[0].at, true);
 		return bin.typedArray.concatenate([header, ...parts]);
 	}
+}
+
+// samples wider than bytes as little-endian bytes
+function littleEndian(samples: Uint16Array | Float32Array) {
+	const out = new Uint8Array(samples.byteLength), view = new DataView(out.buffer);
+	samples.forEach(samples instanceof Float32Array ? (v, i) => view.setFloat32(i * 4, v, true) : (v, i) => view.setUint16(i * 2, v, true));
+	return out;
 }
 
 export class TIFFMulti extends Image {

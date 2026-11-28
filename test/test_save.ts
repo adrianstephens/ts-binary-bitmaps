@@ -1,15 +1,16 @@
 import * as assert from 'assert';
-import {Image, PlaneName, Type, DDS, GIF, JPEG, PNG, PSD, TGA, TIFF, WebP} from '../dist/index';
+import {Image, LayerImage, PlaneName, Type, BMP, DDS, EXR, GIF, HDR, JPEG, PFM, PNG, PSD, TGA, TIFF, WebP, linearise} from '../dist/index';
 
 const W = 37, H = 23;
 
-function image(plane: PlaneName, channels: number, sample: (x: number, y: number, c: number) => number, array: new (n: number) => Uint8Array | Uint16Array = Uint8Array, unpalette?: Image['unpalette']) {
+function image(plane: PlaneName, channels: number, sample: (x: number, y: number, c: number) => number, array: new (n: number) => Uint8Array | Uint16Array | Float32Array = Uint8Array, unpalette?: Image['unpalette']) {
 	const pixels = new array(W * H * channels);
 	for (let y = 0, i = 0; y < H; y++)
 		for (let x = 0; x < W; x++)
 			for (let c = 0; c < channels; c++)
 				pixels[i++] = sample(x, y, c);
-	const result = new Image('2d', W, H, {[plane]: {width: W, height: H, getPixels: async () => pixels}});
+	const linear = array === Float32Array || undefined;
+	const result = new Image('2d', W, H, {[plane]: {width: W, height: H, array: array === Uint8Array ? undefined : array, linear, getPixels: async () => pixels}});
 	result.unpalette = unpalette;
 	return result;
 }
@@ -40,7 +41,7 @@ class Layers extends Image {
 }
 const layered = new Layers([images.rgb, images.grey, images.indexed]);
 
-export async function same(a: Image, b: Pick<Image, 'getPixels'>, plane: PlaneName, array: Uint8ArrayConstructor | Uint16ArrayConstructor) {
+export async function same(a: Image, b: Pick<Image, 'getPixels'>, plane: PlaneName, array: Uint8ArrayConstructor | Uint16ArrayConstructor | Float32ArrayConstructor) {
 	const [pa, pb] = await Promise.all([a.getPixels({plane, array}), b.getPixels({plane, array})]);
 	assert.deepEqual([pb.width, pb.height], [pa.width, pa.height]);
 	assert.deepEqual(Array.from(pb.pixels), Array.from(pa.pixels));
@@ -80,10 +81,24 @@ interface Format {
 const lossless: [string, Format, Uint8ArrayConstructor | Uint16ArrayConstructor][] = [
 	['png', PNG, Uint16Array],
 	['tga', TGA, Uint8Array],
-	['psd', PSD, Uint8Array],
-	['tiff', TIFF, Uint8Array],
-	['dds', DDS, Uint8Array],
+	['psd', PSD, Uint16Array],
+	['tiff', TIFF, Uint16Array],
+	['dds', DDS, Uint16Array],
 	['webp', WebP, Uint8Array],
+];
+
+// linear (HDR) pictures, beyond 0..1 and below 0, and the formats that keep them exactly as floats
+const hdr = {
+	rgb:	image('RGB', 3, (x, y, c) => (noise(x, y, c) - 30) / 25, Float32Array),
+	rgba:	image('RGBA', 4, (x, y, c) => c === 3 ? ((y * 11) & 255) / 255 : (noise(x, y, c) - 30) / 25, Float32Array),
+	grey:	image('Y', 1, (x, y) => noise(x, y, 0) / 7, Float32Array),
+};
+const floats: [string, Format, (keyof typeof hdr)[]][] = [
+	['tiff', TIFF, ['rgb', 'rgba', 'grey']],
+	['psd', PSD, ['rgb', 'rgba', 'grey']],
+	['dds', DDS, ['rgb', 'rgba']],
+	['exr', {save: image => EXR.save(image, {float: true}), load: EXR.load}, ['rgb', 'rgba', 'grey']],
+	['pfm', PFM, ['rgb', 'grey']],
 ];
 
 (async () => {
@@ -93,6 +108,46 @@ const lossless: [string, Format, Uint8ArrayConstructor | Uint16ArrayConstructor]
 			console.log(`ok   ${format} ${name}`);
 		}
 	}
+
+	for (const [format, {save, load}, names] of floats) {
+		for (const name of names) {
+			const loaded = await load(await save(hdr[name]));
+			assert.ok(Object.values(loaded.planes).some(p => p?.linear), `${format} ${name} is not linear`);
+			await same(hdr[name], loaded, name === 'grey' ? 'Y' : name === 'rgb' ? 'RGB' : 'RGBA', Float32Array);
+			console.log(`ok   ${format} float ${name}`);
+		}
+	}
+
+	// linear colour written by a format of integers is made sRGB (and by an HDR one, sRGB colour is made linear)
+	const png16 = await PNG.load(await PNG.save(hdr.rgb));
+	const [lin, enc] = await Promise.all([hdr.rgb.getPixels({plane: 'RGB', array: Float32Array}), png16.getPixels({plane: 'RGB', array: Float32Array})]);
+	const gamma = (v: number) => v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055;
+	lin.pixels.forEach((v, i) => assert.ok(Math.abs(enc.pixels[i] - Math.min(1, Math.max(0, gamma(v)))) <= 0.5 / 65535, `png of linear at ${i}`));
+	const fromSrgb = await (await PFM.load(await PFM.save(images.rgb))).getPixels({plane: 'RGB', array: Float32Array});
+	(await images.rgb.getPixels({plane: 'RGB', array: Float32Array})).pixels.forEach((v, i) => assert.ok(Math.abs(fromSrgb.pixels[i] - linearise(v)) < 1e-6, `pfm of sRGB at ${i}`));
+	console.log(`ok   linear made sRGB, and sRGB made linear`);
+
+	// a picture of layers is written by a format of one picture as itself, not as a layer of it
+	class Layered extends LayerImage {
+		constructor() {
+			super('2d', W, H, images.rgb.planes);
+			this.depth = 1;
+		}
+		getLayer(i: number | string) {
+			return i === 0 ? images.gradient : undefined;
+		}
+	}
+	for (const [format, {save, load}] of [['png', PNG], ['tga', TGA], ['psd', PSD]] as [string, Format][]) {
+		await same(images.rgb, await load(await save(new Layered())), 'RGB', Uint8Array);
+		console.log(`ok   ${format} of layers writes the picture`);
+	}
+
+	// a PNG of 16-bit grey says so: its grey is kept in 16 bits, and asked for in them it is as it was
+	const deepGrey = image('Y', 1, (x, y) => x * 1700 + y * 13, Uint16Array);
+	const png = await PNG.load(await PNG.save(deepGrey));
+	assert.equal(png.planes.Y?.array, Uint16Array);
+	await same(deepGrey, png, 'Y', Uint16Array);
+	console.log(`ok   png 16-bit grey kept in 16 bits`);
 
 	const tiff = await TIFF.load(await TIFF.save(layered));
 	for (let layer = 0; layer < layered.depth!; layer++)
@@ -138,6 +193,18 @@ const lossless: [string, Format, Uint8ArrayConstructor | Uint16ArrayConstructor]
 	const worst = await worstRGB(images.smooth, JPEG.load(await JPEG.save(images.smooth)));
 	assert.ok(worst <= 12, `smooth at the default: worst ${worst}`);
 	console.log(`ok   jpeg default`);
+
+	// values (a CT slice, in Hounsfield units) are written as they are seen: grey through their window (16 bits where the format
+	// keeps them; the other way about when its min is above its max); with no window, through all of them
+	const hu = Int16Array.from({length: W * H}, (_, i) => (i % W) * 40 - 600);
+	const values = (window?: {min: number, max: number}) => new Image('2d', W, H, {V: {width: W, height: H, array: Int16Array, window, units: 'HU', getPixels: async () => hu}});
+	const seen = (black: number, white: number, max: number) => Array.from(hu, v => Math.round(Math.min(1, Math.max(0, (v - black) / (white - black))) * max));
+	assert.deepEqual(Array.from((await (await PNG.load(await PNG.save(values({min: -160, max: 240})))).getPixels({plane: 'Y', array: Uint16Array})).pixels), seen(-160, 240, 65535));
+	console.log(`ok   values through their window, in 16 bits`);
+	assert.deepEqual(Array.from((await (await TIFF.load(await TIFF.save(values({min: 240, max: -160})))).getPixels({plane: 'Y', array: Uint16Array})).pixels), seen(240, -160, 65535));
+	console.log(`ok   inverted`);
+	assert.deepEqual(Array.from((await BMP.load(await BMP.save(values())).getPixels({plane: 'RGB'})).pixels.filter((_, i) => i % 3 === 0)), seen(-600, 840, 255));
+	console.log(`ok   through all of them, in bytes`);
 })().catch(error => {
 	console.error(`FAIL ${error.stack}`);
 	process.exitCode = 1;

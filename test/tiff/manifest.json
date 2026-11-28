@@ -1,0 +1,86 @@
+{
+	"u16_grey": {
+		"width": 37,
+		"height": 23,
+		"channels": 1,
+		"dtype": "<u2"
+	},
+	"u16_grey_lzw_pred": {
+		"width": 37,
+		"height": 23,
+		"channels": 1,
+		"dtype": "<u2"
+	},
+	"u16_grey_be": {
+		"width": 37,
+		"height": 23,
+		"channels": 1,
+		"dtype": "<u2"
+	},
+	"u16_rgb_zip_pred": {
+		"width": 37,
+		"height": 23,
+		"channels": 3,
+		"dtype": "<u2"
+	},
+	"u16_rgb_be_pred": {
+		"width": 37,
+		"height": 23,
+		"channels": 3,
+		"dtype": "<u2"
+	},
+	"u16_rgba": {
+		"width": 37,
+		"height": 23,
+		"channels": 4,
+		"dtype": "<u2"
+	},
+	"u16_rgb_planar": {
+		"width": 37,
+		"height": 23,
+		"channels": 3,
+		"dtype": "<u2"
+	},
+	"u16_rgb_tiled": {
+		"width": 32,
+		"height": 23,
+		"channels": 3,
+		"dtype": "<u2"
+	},
+	"f32_rgb": {
+		"width": 37,
+		"height": 23,
+		"channels": 3,
+		"dtype": "<f4"
+	},
+	"f32_rgb_zip_pred": {
+		"width": 37,
+		"height": 23,
+		"channels": 3,
+		"dtype": "<f4"
+	},
+	"f32_rgb_be_pred": {
+		"width": 37,
+		"height": 23,
+		"channels": 3,
+		"dtype": "<f4"
+	},
+	"f16_grey": {
+		"width": 37,
+		"height": 23,
+		"channels": 1,
+		"dtype": "<f4"
+	},
+	"f16_grey_pred": {
+		"width": 37,
+		"height": 23,
+		"channels": 1,
+		"dtype": "<f4"
+	},
+	"u32_grey": {
+		"width": 37,
+		"height": 23,
+		"channels": 1,
+		"dtype": "<u4"
+	}
+}

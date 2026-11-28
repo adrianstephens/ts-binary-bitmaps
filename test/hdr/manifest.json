@@ -1,0 +1,81 @@
+{
+	"rle": {
+		"file": "rle.hdr",
+		"width": 37,
+		"height": 23,
+		"channels": 3
+	},
+	"flat": {
+		"file": "flat.hdr",
+		"width": 5,
+		"height": 9,
+		"channels": 3
+	},
+	"o_pY23pX37": {
+		"file": "o_pY23pX37.hdr",
+		"width": 37,
+		"height": 23,
+		"channels": 3
+	},
+	"o_mY23mX37": {
+		"file": "o_mY23mX37.hdr",
+		"width": 37,
+		"height": 23,
+		"channels": 3
+	},
+	"o_pY23mX37": {
+		"file": "o_pY23mX37.hdr",
+		"width": 37,
+		"height": 23,
+		"channels": 3
+	},
+	"o_mX37pY23": {
+		"file": "o_mX37pY23.hdr",
+		"width": 37,
+		"height": 23,
+		"channels": 3
+	},
+	"o_pX37pY23": {
+		"file": "o_pX37pY23.hdr",
+		"width": 37,
+		"height": 23,
+		"channels": 3
+	},
+	"o_mX37mY23": {
+		"file": "o_mX37mY23.hdr",
+		"width": 37,
+		"height": 23,
+		"channels": 3
+	},
+	"o_pX37mY23": {
+		"file": "o_pX37mY23.hdr",
+		"width": 37,
+		"height": 23,
+		"channels": 3
+	},
+	"oldrle": {
+		"file": "oldrle.hdr",
+		"width": 37,
+		"height": 23,
+		"channels": 3
+	},
+	"xyze": {
+		"file": "xyze.hdr",
+		"width": 37,
+		"height": 23,
+		"channels": 3,
+		"xyz": true
+	},
+	"pfm_rgb": {
+		"file": "pfm_rgb.pfm",
+		"width": 17,
+		"height": 6,
+		"channels": 3
+	},
+	"pfm_grey": {
+		"file": "pfm_grey.pfm",
+		"width": 11,
+		"height": 4,
+		"channels": 1
+	}
+}

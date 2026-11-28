@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, LayerImage, Options, PlaneName, PlaneType, Result, Type, putRgb, putRgba, ycbcrToRgb, to255, mipSize, toArray, saveable, ownPlane} from './common.js';
+import {Image, LayerImage, Options, PlaneName, PlaneType, Result, Type, SamplesConstructor, putRgb, putRgba, ycbcrToRgb, to255, toArray, sampleMax, saveable, ownPlane} from './common.js';
 
 const u32 = bin.UINT32_LE;
 // a structure's size that counts its own four bytes
@@ -135,7 +135,29 @@ const DXGI_FORMAT = {
 	BC3_PREMUL:				0x80000001, // not an official DXGI format, but commonly used in legacy DXT4 files
 } as const;
 
-const rgb565 = bin.bitfields.BitFields(0, { r: to255(5), g: to255(6), b: to255(5) } as const);
+export type DXGIFormat	= keyof typeof DXGI_FORMAT;
+/** The formats of 4 x 4 blocks: BC1-BC7 */
+export type BlockFormat	= Extract<DXGIFormat, `BC${string}`>;
+const isBlockFormat		= (format: DXGIFormat): format is BlockFormat => format.startsWith('BC');
+const blockBytes		= (format: BlockFormat) => /^BC[14]_/.test(format) ? 8 : 16;
+
+/** A texture's blocks as a DDS keeps them: each level, from the largest, with its faces, slices or layers one after another (a volume's
+ *  levels have half the slices of the one before); `height` is one layer's */
+export interface BlockTexture {
+	type:	Type;
+	width:	number;
+	height:	number;
+	depth:	number;
+	format:	BlockFormat;
+	mips:	Uint8Array[];
+}
+
+// a level's size (D3D's: halved, rounded down), and that in blocks for a block-compressed format
+const levelSize		= (size: number, level: number) => Math.max(1, size >> level);
+const blocksAcross	= (size: number, level: number) => (levelSize(size, level) + 3) >> 2;
+
+// (blue in the low bits)
+const rgb565 = bin.bitfields.BitFields(0, { b: to255(5), g: to255(6), r: to255(5) } as const);
 
 const BC1 = {
 	color0:	16,
@@ -196,7 +218,6 @@ const r4g4			= bin.typedArray.BitFields({ r: 4,	g: 4 } as const);
 const g4r4			= bin.typedArray.BitFields({ g: 4,	r: 4 } as const);
 
 const {float16, float32} = bin;
-const floatTo8 = (x: number) => !Number.isFinite(x) ? 255 : x <= 0 ? 0 : x >= 1 ? 255 : (x * 255 + 0.5) | 0;
 
 const floatArrayTypes = {
 	R32G32B32A32:	bin.typedArray.BitFields({ r: float32, g: float32, b: float32, a: float32 } as const),
@@ -207,6 +228,28 @@ const floatArrayTypes = {
 	R32:			bin.typedArray.BitFields(float32),
 	R16:			bin.typedArray.BitFields(float16),
 };
+
+// an unsigned small float (R11G11B10's): 5 bits of exponent above `mantissa` bits
+const ufloat = (mantissa: number) => (v: number) => {
+	const e = v >> mantissa, m = v & ((1 << mantissa) - 1);
+	return e === 0 ? m * 2 ** (-14 - mantissa) : e === 31 ? (m ? NaN : Infinity) : 2 ** (e - 15) * (1 + m / (1 << mantissa));
+};
+
+// What a layout's channels are given in, and what makes each a sample there: floats as they are (small ones unpacked);
+// integers scaled to bytes, to 16 bits when some are over 8, or to 0..1 floats when some are over 16
+interface SampleConversion {
+	array:		SamplesConstructor;
+	linear?:	true;
+	channel:	Partial<Record<'r' | 'g' | 'b' | 'a', (v: number) => number>>;
+}
+function sampleConversion(layoutName: string, type: string): SampleConversion {
+	if (type === 'FLOAT')
+		return layoutName === 'R11G11B10' ? {array: Float32Array, linear: true, channel: {r: ufloat(6), g: ufloat(6), b: ufloat(5)}} : {array: Float32Array, linear: true, channel: {}};
+	const bits	= [...layoutName.matchAll(/([RGBA])(\d+)/g)].map(m => [m[1].toLowerCase(), +m[2]] as const);
+	const most	= Math.max(0, ...bits.map(b => b[1]));
+	const array	= most > 16 ? Float32Array : most > 8 ? Uint16Array : Uint8Array, max = sampleMax(array), whole = array === Uint8Array ? 8 : 16;
+	return {array, channel: Object.fromEntries(bits.filter(([, n]) => n !== whole).map(([c, n]) => [c, (v: number) => max === 1 ? v / (2 ** n - 1) : Math.round(v * max / (2 ** n - 1))]))};
+}
 
 function splitDxgiFormat(dxgiFormat: keyof typeof DXGI_FORMAT) {
 	for (const suffix of ['_UNORM_SRGB', '_TYPELESS', '_SHAREDEXP', '_FLOAT', '_UNORM', '_SNORM', '_UINT', '_SINT', '_UF16', '_SF16']) {
@@ -276,6 +319,12 @@ const BC5BlockPixels = bin.bitfields.Chain({r: BC4, g: BC4} as const, {
 	from() { throw new Error('BC5 block write not supported'); }
 });
 
+// 16-byte blocks kept (see DDS.blocks) but not decoded here
+const UndecodedBlock = (name: string) => bin.bitfields.Chain({lo: bin.bitfields.Array(16, 4), hi: bin.bitfields.Array(16, 4)} as const, {
+	to(): {block: Uint8Array} { throw new Error(`${name} blocks are not decoded here (DDS.blocks gives them as they are)`); },
+	from() { throw new Error(`${name} block write not supported`); }
+});
+
 interface LAYOUT {
 	plane:	PlaneName;
 	array:	bin.typedArray.TypedArrayConstructor<any>;
@@ -314,8 +363,8 @@ const LayoutInfo: Record<string, LAYOUT | LAYOUT[]> = {
 	BC3:				{ plane: 'RGBA', 	array: bin.typedArray.BitFields(BC3BlockPixels) },
 	BC4:				{ plane: 'R', 		array: bin.typedArray.BitFields(BC4BlockPixels) },
 	BC5:				{ plane: 'RG', 		array: bin.typedArray.BitFields(BC5BlockPixels) },
-	//BC6:				{ plane: '?', 		: bin.typedArray.BitFieldsTypedArray(BC6BlockPixels) },
-	//BC7:				{ plane: '?', 		: bin.typedArray.BitFieldsTypedArray(BC7BlockPixels) },
+	BC6H:				{ plane: 'RGB', 	array: bin.typedArray.BitFields(UndecodedBlock('BC6H')) },
+	BC7:				{ plane: 'RGBA', 	array: bin.typedArray.BitFields(UndecodedBlock('BC7')) },
 	R16G8:				{ plane: 'RG', 		array: bin.typedArray.BitFields({ r: 16, g: 8	})},
 	R4G4:				{ plane: 'RG', 		array: r4g4 },
 
@@ -529,6 +578,8 @@ const DDSSpec = {
 	body: 	bin.Remainder,
 };
 
+type PixelFormat = bin.ReadType<typeof DDSSpec>['header']['ddspf'];
+
 function MaskPixels(bits: number, r: number, g: number, b: number, a: number) : bin.bitfields.BitAdapter<number, any> {
 	function getMaskConsts(mask: number) {
 		const shift = mask ? bin.lowestSetIndex(mask) : 0;
@@ -635,26 +686,41 @@ function copyPlane<T>(src: {at(index: number): T | undefined}, width: number, he
 	}
 }
 
+// what a DDS's header names its pixels' format as, if it does (else bit masks say what they are)
+function formatOf(dds: bin.ReadType<typeof DDSSpec>): DXGIFormat | undefined {
+	return dds.dx10?.dxgiFormat ?? (dds.header.ddspf.flags.FOURCC ? FourCCs[dds.header.ddspf.fourCC] : undefined);
+}
+
+// what a DDS holds, as either header says: a volume's slices, a cube's faces, an array's layers, or one picture; and how many
+function shapeOf(dds: bin.ReadType<typeof DDSSpec>): {type: Type, depth: number} {
+	const {caps2, depth} = dds.header, dx10 = dds.dx10;
+	return caps2.VOLUME || dx10?.resourceDimension === 'TEXTURE3D'	? {type: '3d', depth: depth || 1}
+		: caps2.CUBEMAP || dx10?.miscFlag.TEXTURECUBE				? {type: 'cube', depth: 6}
+		: dx10 && dx10.arraySize > 1								? {type: '2d-array', depth: dx10.arraySize}
+		: {type: '2d', depth: 1};
+}
+
 export class DDS extends Image {
 	depth:	 number;
+	readonly format?: DXGIFormat;
 
-	constructor(dds: bin.ReadType<typeof DDSSpec>, plane: PlaneName, public mips: bin.typedArray.TypedArray<any>[], private bytes?: number[]) {
-		const {width, height, caps2} = dds.header;
-		const type: Type = caps2.VOLUME				? '3d'
-			: caps2.CUBEMAP							? 'cube'
-			: dds.dx10 && dds.dx10.arraySize > 1	? '2d-array'
-			: '2d';
-		const depth	= type === '2d-array'	? dds.dx10!.arraySize
-					: type === 'cube'		? 6
-					: dds.header.depth || 1;
+	constructor(dds: bin.ReadType<typeof DDSSpec>, plane: PlaneName, public mips: bin.typedArray.TypedArray<any>[], private bytes?: number[], private samples: SampleConversion = {array: Uint8Array, channel: {}}) {
+		const {width, height} = dds.header, {type, depth} = shapeOf(dds);
 
-		super(type, width, height, {[plane]: {width, height: height * depth}});
+		super(type, width, height, {[plane]: {width, height: height * depth, array: samples.array === Uint8Array ? undefined : samples.array, linear: samples.linear}});
 		this.depth		= depth;
+		this.format		= formatOf(dds);
 		if (dds.palette)
 			this.unpalette	= i => {
 				const p = dds.palette![i];
 				return [p.r, p.g, p.b/*, p.a*/];
 			};
+	}
+
+	/** The texture's blocks, as the file has them, if it is of a block-compressed format (BC1-BC7): what saveBlocks writes */
+	get blocks(): BlockTexture | undefined {
+		const {type, width, height, depth, format} = this;
+		return format && isBlockFormat(format) ? {type, width, height, depth, format, mips: this.mips.map(m => new Uint8Array(m.buffer, m.byteOffset, m.byteLength))} : undefined;
 	}
 
 	async getPixels(options: Options): Promise<Result> {
@@ -663,8 +729,8 @@ export class DDS extends Image {
 
 	private async decode(options: Options): Promise<Result> {
 		const mip		= options.mip ?? 0;
-		const width		= mipSize(this.width, mip);
-		const depth		= this.type === '3d' ? mipSize(this.depth, mip) : this.depth;
+		const width		= levelSize(this.width, mip);
+		const depth		= this.type === '3d' ? levelSize(this.depth, mip) : this.depth;
 
 		// all the layers are each of the layers, one after another (block-compressed ones can't be taken as a single tall image)
 		if (this.type !== '3d' && depth > 1 && typeof options.layer !== 'number') {
@@ -672,11 +738,11 @@ export class DDS extends Image {
 			return {plane: layers[0].plane, width, height: layers[0].height * depth, pixels: bin.typedArray.concatenate(layers.map(l => l.pixels))};
 		}
 
-		let plane0		= Object.keys(this.planes)[0] as PlaneName;
+		const plane0	= Object.keys(this.planes)[0] as PlaneName;
 		let stride		= width;
 		let src			= this.mips[mip];
-		let	height		= mipSize(this.height, mip);
-		const block		= 'block' in src[0];
+		let	height		= levelSize(this.height, mip);
+		const block		= typeof src[0] === 'object' && 'block' in src[0];
 
 		if (typeof options.layer == 'number') {
 			const layer = options.layer;
@@ -699,52 +765,57 @@ export class DDS extends Image {
 			}
 		}
 
-		if (plane0 === 'I' && this.unpalette) {
-			const pixels = new Uint8Array(numpixels * 4);
-			for (let i = 0, j = 0; i < numpixels; i++, j += 4) {
+		if (plane0 === 'I' && this.unpalette && (options.plane === 'RGBA' || options.plane === 'RGB')) {
+			const n = options.plane === 'RGBA' ? 4 : 3, pixels = new Uint8Array(numpixels * n).fill(255);
+			for (let i = 0, j = 0; i < numpixels; i++, j += n) {
 				const color = this.unpalette(src[i]);
 				putRgb(pixels, j, color[0], color[1], color[2]);
 			}
-			src		= pixels;
-			plane0	= 'RGB';
+			return {plane: options.plane, width, height, pixels};
 
 		} else if (block) {
 			src		= linearize(src, (width + 3) >> 2, (height + 3) >> 2);
 			stride	= (width + 3) & ~3;
 		}
 
-		if (options.plane === 'RGBA') {
-			const pixels = new Uint8Array(width * height * 4);
+		const {array, channel} = this.samples, max = sampleMax(array), same = (v: number) => v;
+		const [R, G, B, A] = [channel.r ?? same, channel.g ?? same, channel.b ?? same, channel.a ?? same];
+		const n = options.plane === 'RGBA' ? 4 : options.plane === 'RGB' ? 3 : 1;
+		if (n > 1 || options.plane === 'Y') {
+			const pixels = new array(width * height * n);
 			switch (plane0) {
 				case 'RGBA':
 				case 'RGB':
 				case 'RG':
-					copyPlane<PlaneType<'RGBA'>>(src, width, height, stride, 4, (i, src) => putRgba(pixels, i, src.r, src.g, src.b ?? 0, src.a ?? 255));
-					break;
+					if (n === 1)
+						break;
+					copyPlane<PlaneType<'RGBA'>>(src, width, height, stride, n, (i, src) => {
+						putRgb(pixels, i, R(src.r), G(src.g), src.b === undefined ? 0 : B(src.b));
+						if (n === 4)
+							pixels[i + 3] = src.a === undefined ? max : A(src.a);
+					});
+					return {plane: options.plane, width, height, pixels};
+				case 'Y':
+					copyPlane<number>(src, width, height, stride, n, (i, src) => {
+						pixels[i] = R(src);
+						if (n > 1)
+							pixels[i + 1] = pixels[i + 2] = pixels[i];
+						if (n === 4)
+							pixels[i + 3] = max;
+					});
+					return {plane: options.plane, width, height, pixels};
 				case 'YCbCr':
 				case 'YCbCrA':
-					copyPlane<PlaneType<'RGBA'>>(src, width, height, stride, 4, (i, src) => {ycbcrToRgb(pixels, i, src.r, src.g - 128, src.b - 128); pixels[i + 3] = src.a ?? 255;});
-					break;
-				default:
-					throw new Error('No plane available to extract RGBA pixels');
+					if (n === 1)
+						break;
+					copyPlane<PlaneType<'RGBA'>>(src, width, height, stride, n, (i, src) => {
+						ycbcrToRgb(pixels, i, src.r, src.g - 128, src.b - 128);
+						if (n === 4)
+							pixels[i + 3] = src.a ?? 255;
+					});
+					return {plane: options.plane, width, height, pixels};
 			}
-			return {plane: 'RGBA', width, height, pixels};
-
-		} else if (options.plane === 'RGB') {
-			const pixels = new Uint8Array(width * height * 3);
-			switch (plane0) {
-				case 'RGBA':
-				case 'RGB':
-				case 'RG':
-					copyPlane<PlaneType<'RGB'>>(src, width, height, stride, 3, (i, src) => putRgb(pixels, i, src.r, src.g, src.b ??0));
-					break;
-				case 'YCbCr':
-					copyPlane<PlaneType<'RGB'>>(src, width, height, stride, 3, (i, src) => ycbcrToRgb(pixels, i, src.r, src.g - 128, src.b - 128));
-					break;
-				default:
-					throw new Error('No RGB plane available to extract RGB pixels');
-			}
-			return {plane: 'RGB', width, height, pixels};
+			throw new Error(`No plane available to extract ${options.plane} pixels`);
 
 		} else if (options.plane === 'YCbCr') {
 			const pixels = new Uint8Array(width * height * 3);
@@ -757,19 +828,23 @@ export class DDS extends Image {
 		throw new Error(`Unsupported plane ${options.plane}`);
 	}
 
+	static check(data: Uint8Array): boolean {
+		return data.length >= 128 && data[0] === 0x44 && data[1] === 0x44 && data[2] === 0x53 && data[3] === 0x20;	// 'DDS '
+	}
+
 	static load(data: Uint8Array): DDS {
 		const dds		= bin.read(new bin.stream(data), DDSSpec);
 		const body		= dds.body;
 		const flags		= dds.header.flags;
 
 		const fmtflags	= dds.header.ddspf.flags;
-		const fourCC	= fmtflags.FOURCC ? dds.header.ddspf.fourCC : null;
-		const dxgiFormat = dds.dx10?.dxgiFormat ?? (fourCC ? FourCCs[fourCC] : null);
+		const dxgiFormat = formatOf(dds);
 
-		let block 	= 0;
+		let block 	= false;
 		let plane: PlaneName = 'RGBA';
 		let arrayType: bin.typedArray.TypedArrayConstructor<any> | undefined;
 		let bytes: number[] | undefined;
+		let samples: SampleConversion | undefined;
 
 		if (dxgiFormat) {
 			const {layoutName, type} = splitDxgiFormat(dxgiFormat);
@@ -782,10 +857,14 @@ export class DDS extends Image {
 			} else {
 				arrayType	= layout.array;
 				plane		= layout.plane;
-				block		= layoutName.startsWith('BC') ? 2 : 0;
+				block		= layoutName.startsWith('BC');
 				bytes		= ByteChannels[layoutName];
 				if (type === 'FLOAT')
 					arrayType = (floatArrayTypes as any)[layoutName] ?? arrayType;
+				samples		= sampleConversion(layoutName, type);
+				// (one channel is grey)
+				if (plane === 'R')
+					plane	= 'Y';
 			}
 
 		} else {
@@ -813,14 +892,17 @@ export class DDS extends Image {
 		const mipcount	= flags.MIPMAPCOUNT ? dds.header.mipMapCount || 1 : 1;
 		const width		= dds.header.width;
 		const height	= dds.header.height;
-		const depth		= (dds.dx10 && dds.dx10.arraySize) || (dds.header.caps2.CUBEMAP ? 6 : dds.header.depth) || 1;
+		const {type, depth} = shapeOf(dds);
+		// a level's width or height in elements: pixels, or blocks
+		const across	= (size: number, level: number) => block ? blocksAcross(size, level) : levelSize(size, level);
 
 		try {
-			if (dds.header.depth) {
-				for (let i = 0, offset = body.byteOffset; i < mipcount; i++) {
-					const w = mipSize(width, block + i);
-					const h = mipSize(height, block + i);
-					const d = mipSize(depth, i);
+			if (type === '3d') {
+				// (as many levels as the file holds: one can have fewer than its header says)
+				for (let i = 0, offset = body.byteOffset; i < mipcount && offset + across(width, i) * across(height, i) * levelSize(depth, i) * bpp <= body.byteOffset + body.byteLength; i++) {
+					const w = across(width, i);
+					const h = across(height, i);
+					const d = levelSize(depth, i);
 
 					if (i === 0 && (flags.PITCH || flags.LINEARSIZE)) {
 						const length	= flags.PITCH ? h * d : d;
@@ -837,9 +919,10 @@ export class DDS extends Image {
 			} else {
 				for (let s = 0/*, offset = body.byteOffset*/; s < depth; s++) {
 					let offset = body.byteOffset + body.byteLength * s / depth;
-					for (let i = 0; i < mipcount; i++) {
-						const w = mipSize(width, block + i);
-						const h = mipSize(height, block + i);
+					const end	= body.byteOffset + body.byteLength * (s + 1) / depth;
+					for (let i = 0; i < mipcount && offset + across(width, i) * across(height, i) * bpp <= end; i++) {
+						const w = across(width, i);
+						const h = across(height, i);
 
 						if (i === 0 && flags.PITCH && pitch != w * bpp) {
 							const rows = arrayType.from(bin.typedArray.concatenate(Array.from({ length: h }, (_, y) =>
@@ -861,7 +944,7 @@ export class DDS extends Image {
 		} catch(e) {
 			console.log(e);
 		}
-		return new DDS(dds, plane, mips, bytes);
+		return new DDS(dds, plane, mips, bytes, samples);
 	}
 
 	// An uncompressed DDS (no mips) of the image's colour as R8G8B8A8, its alpha marked if any layer has it: a cube's faces
@@ -871,41 +954,68 @@ export class DDS extends Image {
 		const cube		= image.type === 'cube';
 		const volume	= image.type === '3d';
 		const count		= image.depth || (cube ? 6 : 1);
-		const array		= count > 1 && !cube && !volume;
+		const isArray	= count > 1 && !cube && !volume;
 		let layers;
 		if (cube && !image.depth && image.height % 6 === 0) {
-			const whole	= await saveable(image, ['RGBA'], {canvas: true});
+			const whole	= await saveable(image, ['RGBA'], {canvas: true, deep: true, float: true});
 			const face	= whole.height / 6;
 			const size	= whole.width * face * 4;
 			layers		= Array.from({length: 6}, (_, i) => ({...whole, height: face, pixels: whole.pixels.subarray(i * size, (i + 1) * size)}));
 		} else {
-			layers		= await Promise.all(Array.from({length: count}, (_, layer) => saveable(image, ['RGBA'], {layer, canvas: true})));
+			layers		= await Promise.all(Array.from({length: count}, (_, layer) => saveable(image, ['RGBA'], {layer, canvas: true, deep: true, float: true})));
 		}
+		// all layers at the deepest any has: bytes, 16 bits, or (linear) floats
+		const format	= layers.some(l => l.pixels instanceof Float32Array) ? 'R32G32B32A32_FLOAT' : layers.some(l => l.pixels instanceof Uint16Array) ? 'R16G16B16A16_UNORM' : 'R8G8B8A8_UNORM';
+		const array		= format === 'R32G32B32A32_FLOAT' ? Float32Array : format === 'R16G16B16A16_UNORM' ? Uint16Array : Uint8Array;
+		const bytes		= layers.map(l => {
+			const pixels = l.pixels instanceof array ? l.pixels : toArray({plane: 'RGBA', width: l.width, height: l.height, pixels: l.pixels}, array).pixels;
+			return new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength);
+		});
 		const alpha		= Array.from({length: count}, (_, layer) => ownPlane(image, layer)).some(p => p.endsWith('A')) || (count > 1 && Array.from({length: count}, (_, layer) => image.getLayer(layer)).some(l => l && (l.width !== image.width || l.height !== image.height || (l as LayerImage).left || (l as LayerImage).top)));
 		const {width, height} = layers[0];
+		const legacy: PixelFormat | undefined = format === 'R8G8B8A8_UNORM' ? {flags: {RGB: true, ...alpha ? {ALPHA: true} : {}}, fourCC: '\0\0\0\0', RGBBitCount: 32, RBitMask: 0xff, GBitMask: 0xff00, BBitMask: 0xff0000, ABitMask: alpha ? 0xff000000 : 0} : undefined;
+		return write(image.type, width, height, count, 1, format, legacy, {pitch: width * 4 * array.BYTES_PER_ELEMENT}, bin.typedArray.concatenate(bytes));
+	}
 
-		const s = new bin.growingStream();
-		bin.write(s, DDSSpec, {
-			header: {
-				flags:				{CAPS: true, HEIGHT: true, WIDTH: true, PITCH: true, PIXELFORMAT: true, ...volume ? {DEPTH: true} : {}},
-				height, width,
-				pitchOrLinearSize:	width * 4,
-				depth:				volume ? count : 0,
-				mipMapCount:		0,
-				reserved1:			new Uint32Array(11),
-				ddspf: array
-					? {flags: {FOURCC: true}, fourCC: 'DX10', RGBBitCount: 0, RBitMask: 0, GBitMask: 0, BBitMask: 0, ABitMask: 0}
-					: {flags: {RGB: true, ...alpha ? {ALPHA: true} : {}}, fourCC: '\0\0\0\0', RGBBitCount: 32, RBitMask: 0xff, GBitMask: 0xff00, BBitMask: 0xff0000, ABitMask: alpha ? 0xff000000 : 0},
-				caps:				{TEXTURE: true, ...count > 1 ? {COMPLEX: true} : {}},
-				caps2:				cube ? {CUBEMAP: true, CUBEMAP_POSITIVEX: true, CUBEMAP_NEGATIVEX: true, CUBEMAP_POSITIVEY: true, CUBEMAP_NEGATIVEY: true, CUBEMAP_POSITIVEZ: true, CUBEMAP_NEGATIVEZ: true}
-									: volume ? {VOLUME: true} : {},
-				caps3:				{},
-				caps4:				0,
-				reserved2:			0,
-			},
-			dx10:	array ? {dxgiFormat: 'R8G8B8A8_UNORM', resourceDimension: 'TEXTURE2D', miscFlag: {}, arraySize: count, miscFlags2: {}} : undefined,
-			body:	bin.typedArray.concatenate(layers.map(l => l.pixels)),
-		});
-		return s.terminate();
+	/** A DDS of a texture's blocks (as `blocks` gives them), under the legacy header's FourCC where it has one for the format (DXT1,
+	 *  DXT5, ATI2...) and the texture is not an array of layers */
+	static saveBlocks(texture: BlockTexture): Uint8Array {
+		const {type, width, height, depth, format, mips} = texture;
+		const size		= (level: number) => blocksAcross(width, level) * blocksAcross(height, level) * blockBytes(format);
+		const fourCC	= Object.entries(FourCCs).find(([, f]) => f === format)?.[0];
+		// (a volume's levels one after another; any other's layers, each with its levels)
+		const body		= type === '3d' ? mips : Array.from({length: depth}, (_, layer) => mips.map((m, level) => m.subarray(layer * size(level), (layer + 1) * size(level)))).flat();
+		return write(type, width, height, depth, mips.length, format, fourCC ? {flags: {FOURCC: true}, fourCC, RGBBitCount: 0, RBitMask: 0, GBitMask: 0, BBitMask: 0, ABitMask: 0} : undefined, {linear: size(0)}, bin.typedArray.concatenate(body));
 	}
 };
+
+// A DDS of `count` faces, slices or layers of `levels` levels (its body in the file's order): the legacy header's pixel format where it can
+// say what they are (`legacy`) and they are not an array of layers, else DX10's naming `format`. `pitch` is a row's bytes, `linear` the
+// first level's (of a layer)
+function write(type: Type, width: number, height: number, count: number, levels: number, format: DXGIFormat, legacy: PixelFormat | undefined, size: {pitch: number} | {linear: number}, body: Uint8Array) {
+	const cube		= type === 'cube';
+	const volume	= type === '3d';
+	const isArray	= count > 1 && !cube && !volume;
+	const dx10		= isArray || !legacy;
+	const s			= new bin.growingStream();
+	bin.write(s, DDSSpec, {
+		header: {
+			flags:				{CAPS: true, HEIGHT: true, WIDTH: true, PIXELFORMAT: true, ...'pitch' in size ? {PITCH: true} : {LINEARSIZE: true}, ...levels > 1 ? {MIPMAPCOUNT: true} : {}, ...volume ? {DEPTH: true} : {}},
+			height, width,
+			pitchOrLinearSize:	'pitch' in size ? size.pitch : size.linear,
+			depth:				volume ? count : 0,
+			mipMapCount:		levels > 1 ? levels : 0,
+			reserved1:			new Uint32Array(11),
+			ddspf:				dx10 ? {flags: {FOURCC: true}, fourCC: 'DX10', RGBBitCount: 0, RBitMask: 0, GBitMask: 0, BBitMask: 0, ABitMask: 0} : legacy,
+			caps:				{TEXTURE: true, ...count > 1 || levels > 1 ? {COMPLEX: true} : {}, ...levels > 1 ? {MIPMAP: true} : {}},
+			caps2:				cube ? {CUBEMAP: true, CUBEMAP_POSITIVEX: true, CUBEMAP_NEGATIVEX: true, CUBEMAP_POSITIVEY: true, CUBEMAP_NEGATIVEY: true, CUBEMAP_POSITIVEZ: true, CUBEMAP_NEGATIVEZ: true}
+								: volume ? {VOLUME: true} : {},
+			caps3:				{},
+			caps4:				0,
+			reserved2:			0,
+		},
+		dx10:	dx10 ? {dxgiFormat: format, resourceDimension: volume ? 'TEXTURE3D' : 'TEXTURE2D', miscFlag: cube ? {TEXTURECUBE: true} : {}, arraySize: isArray ? count : 1, miscFlags2: {}} : undefined,
+		body,
+	});
+	return s.terminate();
+}

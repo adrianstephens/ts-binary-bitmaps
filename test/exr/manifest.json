@@ -1,0 +1,112 @@
+{
+	"half_rgba_no": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGBA"
+	},
+	"half_rgba_rle": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGBA"
+	},
+	"half_rgba_zips": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGBA"
+	},
+	"half_rgba_zip": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGBA"
+	},
+	"half_rgba_piz": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGBA"
+	},
+	"half_rgba_pxr24": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGBA"
+	},
+	"half_rgba_b44": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGBA"
+	},
+	"half_rgba_b44a": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGBA"
+	},
+	"float_rgb_no": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGB"
+	},
+	"float_rgb_zip": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGB"
+	},
+	"float_rgb_piz": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGB"
+	},
+	"float_rgb_pxr24": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGB"
+	},
+	"float_rgb_b44": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGB"
+	},
+	"half_y_piz": {
+		"width": 37,
+		"height": 23,
+		"channels": "Y"
+	},
+	"uint_y_zip": {
+		"width": 37,
+		"height": 23,
+		"channels": "Y"
+	},
+	"mixed_piz": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGBA"
+	},
+	"tiled_zip": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGBA"
+	},
+	"tiled_piz": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGB"
+	},
+	"tiled_rle": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGBA"
+	},
+	"window": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGB"
+	},
+	"decreasing": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGB"
+	},
+	"multipart": {
+		"width": 37,
+		"height": 23,
+		"channels": "RGB"
+	}
+}

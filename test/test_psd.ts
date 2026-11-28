@@ -1,5 +1,6 @@
 import * as assert from 'assert';
-import {PSD} from '../dist/psd';
+import {PSD, type Guide} from '../dist/psd';
+import {Image} from '../dist/common';
 
 function writeUint16(out: Uint8Array, offset: number, value: number) {
 	out[offset] = (value >> 8) & 0xFF;
@@ -70,7 +71,25 @@ async function testRleGrayscale() {
 	console.log('RLE grayscale PSD decode ok');
 }
 
+// Guides written with the picture come back as they were (an odd count of them leaves the resource an odd length, which the
+// sections after it must not be thrown by), and Photoshop's 1/32 pixel locations keep a half pixel
+async function testGuides() {
+	for (const guides of [
+		[{at: 10, horizontal: false}, {at: 20.5, horizontal: true}, {at: -3, horizontal: true}],
+		[{at: 1, horizontal: false}, {at: 2, horizontal: true}],
+	] as Guide[][]) {
+		const data = new Uint8Array(3 * 2 * 4).fill(200);
+		const image = Object.assign(new Image('2d', 3, 2, {RGBA: {width: 3, height: 2, getPixels: async () => data}}), {guides});
+		const psd = await PSD.load(await PSD.save(image));
+		assert.deepEqual(psd.guides(), guides);
+		const result = await psd.getPixels({plane: 'RGBA'});
+		assert.deepEqual(Array.from(result.pixels), Array.from(data));
+	}
+	console.log('PSD guides round trip ok');
+}
+
 (async () => {
 	await testRawRgb();
 	await testRleGrayscale();
+	await testGuides();
 })();

@@ -4,6 +4,7 @@ import * as bin from '@isopodlabs/binary';
 // helpers
 //-----------------------------------------------------------------------------
 
+export type CancelablePromise<T> = Promise<T> & {cancel(): void};
 export type Cancel	= () => boolean;
 export type Yielder	= () => Promise<void>;
 
@@ -26,16 +27,19 @@ export function clamp8(x: number) {
 function gamma(x: number) {
 	return x <= 0.0031308 ? x * 12.92 : 1.055 * Math.pow(x, 1 / 2.4) - 0.055;
 }
+export function linearise(x: number) {
+	return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+}
 function gamma8(x: number) {
 	return clamp8(Math.round(gamma(x) * 255));
 }
 
 export function to255(bits: number) : bin.bitfields.BitAdapter<number, number> {
-	const s = 255 / ((1 << bits) - 1) | 0;
+	const max = (1 << bits) - 1;
 	return {
 		bits,
-		to: i => i * s,
-		from: i => (i / s) | 0
+		to: i => Math.round(i * 255 / max),
+		from: i => Math.round(i * max / 255)
 	};
 }
 
@@ -55,6 +59,72 @@ export function sampleMax(like: ArrayLike<number> | SamplesConstructor) {
 export function samplesLike(like: ArrayLike<number>, length: number): Samples {
 	return like instanceof Uint16Array ? new Uint16Array(length) : like instanceof Float32Array ? new Float32Array(length) : new Uint8Array(length);
 }
+// `count` samples of `bits` each from bytes as a file stores them: bytes and 16-bit integers kept as they are, wider
+// integers scaled into 0..1 floats, floats (16, 32 or 64 bits) as floats
+export function readSamples(bytes: Uint8Array, count: number, bits: number, float: boolean, be: boolean): Uint8Array | Uint16Array | Float32Array {
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), le = !be;
+	if (!float && bits === 8)
+		return bytes.slice(0, count);
+	if (!float && bits === 16) {
+		const out = new Uint16Array(count);
+		for (let i = 0; i < count; i++)
+			out[i] = view.getUint16(i * 2, le);
+		return out;
+	}
+	const out = new Float32Array(count);
+	if (!float && bits === 32) {
+		for (let i = 0; i < count; i++)
+			out[i] = view.getUint32(i * 4, le) / 4294967295;
+	} else if (float && bits === 16) {
+		for (let i = 0; i < count; i++)
+			out[i] = view.getFloat16(i * 2, le);
+	} else if (float && bits === 32) {
+		for (let i = 0; i < count; i++)
+			out[i] = view.getFloat32(i * 4, le);
+	} else if (float && bits === 64) {
+		for (let i = 0; i < count; i++)
+			out[i] = view.getFloat64(i * 8, le);
+	} else {
+		throw new Error(`Unsupported ${bits}-bit ${float ? 'float' : 'integer'} samples`);
+	}
+	return out;
+}
+
+// Samples with a predictor undone (TIFF's numbering), a row of `rowBytes` at a time: 2 adds each sample to the one `samples`
+// before it; 3 (floats) adds bytes so, then gathers each sample's bytes from planes of them, most significant first
+export function unpredict(predictor: number, buf: Uint8Array, rowBytes: number, samples: number, bits: number, be: boolean) {
+	if (predictor === 2) {
+		const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength), le = !be;
+		for (let row = 0; row + rowBytes <= buf.length; row += rowBytes) {
+			if (bits === 8) {
+				for (let i = row + samples; i < row + rowBytes; i++)
+					buf[i] += buf[i - samples];
+			} else if (bits === 16) {
+				for (let i = row + samples * 2; i < row + rowBytes; i += 2)
+					view.setUint16(i, view.getUint16(i, le) + view.getUint16(i - samples * 2, le), le);
+			} else if (bits === 32) {
+				for (let i = row + samples * 4; i < row + rowBytes; i += 4)
+					view.setUint32(i, view.getUint32(i, le) + view.getUint32(i - samples * 4, le), le);
+			} else {
+				throw new Error(`Unsupported predictor on ${bits}-bit samples`);
+			}
+		}
+	} else if (predictor === 3) {
+		const size = bits >> 3, count = rowBytes / size, tmp = new Uint8Array(rowBytes);
+		for (let row = 0; row + rowBytes <= buf.length; row += rowBytes) {
+			for (let i = row + samples; i < row + rowBytes; i++)
+				buf[i] += buf[i - samples];
+			tmp.set(buf.subarray(row, row + rowBytes));
+			for (let n = 0; n < count; n++)
+				for (let b = 0; b < size; b++)
+					buf[row + n * size + (be ? b : size - 1 - b)] = tmp[b * count + n];
+		}
+	} else if (predictor !== 1) {
+		throw new Error(`Unsupported predictor: ${predictor}`);
+	}
+	return buf;
+}
+
 // a sample of `value` in an array of `max`'s type: rounded into an integer one, kept as it is in a float one
 function toSample(value: number, max: number) {
 	return max === 1 ? value : Math.min(max, Math.max(0, Math.round(value)));
@@ -72,9 +142,18 @@ function copyRect(destWidth: number, destHeight: number, pixels: Samples, left: 
 }
 
 // A result in the array the options asked for, its samples rescaled if it came in another: every format can then be
-// asked for floats or 16 bits, whether or not it stores them. Palette indices are never scaled.
+// asked for floats or 16 bits, whether or not it stores them. Palette indices are never scaled, values only change array.
+// Bytes when no array is asked for, except values, which stay in their own
 export function toArray(result: Result, array?: SamplesConstructor): Result {
-	if (!array || result.plane === 'I')//result.pixels instanceof array || 
+	if (result.plane === 'I' || (result.plane === 'V' && (!array || result.pixels instanceof array)))
+		return result;
+	if (result.plane === 'V') {
+		const out = new array!(result.pixels.length);
+		out.set(result.pixels);
+		return {...result, pixels: out};
+	}
+	array ??= Uint8Array;
+	if (result.pixels.constructor === array)
 		return result;
 	const from = sampleMax(result.pixels), to = sampleMax(array), src = result.pixels;
 	const out = new array(src.length);
@@ -93,10 +172,11 @@ export function ycocgToRgb(pixels: Samples, i: number, Y: number, Co: number, Cg
 	pixels[i + 2] = clamp8(Y - Co - Cg);
 }
 
+// (BT.601 as libjpeg makes it RGB: in 16 bits of fraction, rounded)
 export function ycbcrToRgb(pixels: Samples, i: number, Y: number, Cb: number, Cr: number) {
-	pixels[i + 0] = clamp8((Y + 1.402 * Cr + 0.5) | 0);
-	pixels[i + 1] = clamp8((Y - 0.344136 * Cb - 0.714136 * Cr + 0.5) | 0);
-	pixels[i + 2] = clamp8((Y + 1.772 * Cb + 0.5) | 0);
+	pixels[i + 0] = clamp8(Y + ((91881 * Cr + 32768) >> 16));
+	pixels[i + 1] = clamp8(Y + ((-22554 * Cb - 46802 * Cr + 32768) >> 16));
+	pixels[i + 2] = clamp8(Y + ((116130 * Cb + 32768) >> 16));
 }
 
 export function cmykToRgb(pixels: Samples, i: number, c: number, m: number, y: number, k: number) {
@@ -156,7 +236,8 @@ export type PlaneName	= '?'|'I'|'IA'
 	|'Y'|'Cb'|'Cr'|'CbCr'|'YCbCr'|'YCbCrA'|'YA'
 	|'Cy'|'Ma'|'Ye'|'K'|'CyMaYeK'
 	|'L'|'La'|'Lb'|'LLaLb'|'LLaLbA'
-	|'Depth'|'Stencil';
+	|'Depth'|'Stencil'
+	|'V';		// values: what was measured, in its units (a CT scan's Hounsfield units), never scaled into an array's range
 
 export type PlaneType<K extends PlaneName> = 
 		K extends 'RG'		? {r: number, g: number}
@@ -187,17 +268,65 @@ export interface Result {
 	pixels: Samples;
 }
 
+// the values shown black and white (so the lowest are white when min > max, as DICOM's MONOCHROME1 has them)
+export interface Window {
+	min:	number;
+	max:	number;
+}
+
+// the least and most of some values
+export function range(values: ArrayLike<number>): Window {
+	let min = Infinity, max = -Infinity;
+	for (let i = 0; i < values.length; i++) {
+		min = Math.min(min, values[i]);
+		max = Math.max(max, values[i]);
+	}
+	return {min, max};
+}
+
+// values seen through a window (all of them, with none) as grey in `array`
+export function windowed(values: ArrayLike<number>, window: Window | undefined, array: SamplesConstructor): Samples {
+	const out = new array(values.length), max = sampleMax(array), {min: black, max: white} = window ?? range(values), span = white - black || 1e-6;
+	for (let i = 0; i < values.length; i++) {
+		const v = Math.min(max, Math.max(0, (values[i] - black) / span * max));	// (a ratio first, so half way is exactly a half)
+		out[i] = max === 1 ? v : Math.round(v);
+	}
+	return out;
+}
+
 export interface Plane {
 	width:	number;
 	height:	number;
 	depth?:	number;
 	mips?:	number;
+	array?:		SamplesConstructor;	// what its samples are kept in, if not bytes (a 16-bit PNG's): asked for in it, they are as kept
+	linear?:	boolean;			// its colour is linear light (an HDR image's, which may go beyond 1), not gamma encoded as sRGB is
+	window?:	Window;				// (values) those shown from black to white, if its file says
+	units?:		string;				// (values) what they are measured in
 	getPixels?(options: Options): Promise<Samples>;
+}
+
+/** How an image's planes of Y, Cb and Cr (and A) are made RGB, for a reader of them that does that itself (a GPU) */
+export type YCbCrColour =
+	| {kind: 'jpeg'}	// BT.601 in full range, as ycbcrToRgb makes it; each pixel the chroma sample it falls in
+	| {kind: 'vp8'}		// BT.601 in limited range, as libwebp makes it, chroma by its "fancy" upsampling
+	| {kind: 'heif'} & HeifConversion;
+/** How libheif makes RGB of an HEVC picture (see heif.ts), each pixel the chroma sample it falls in: by matrix 0 (GBR), 8 (YCgCo), 8.8
+ *  fixed point (`fixed`), or else single floats; on samples of these depths (which planes of more than 8 bits give scaled to 16) */
+export interface HeifConversion {
+	matrix:		number;
+	fullRange:	boolean;
+	bitDepth:	number;
+	alphaDepth:	number;
+	shift:		[number, number];					// of chroma, across and down
+	floats:		[number, number, number, number];	// rCr, gCb, gCr, bCb
+	fixed?:		[number, number, number, number];
 }
 
 export class Image {
 	depth?:		number;
 	unpalette?:	(i: number) => [number, number, number];
+	colour?:	YCbCrColour;	// how its Y, Cb and Cr planes are made RGB, if not as JPEG's are
 	
 	constructor(
 		public type: 	Type,
@@ -238,6 +367,7 @@ export interface LayerMask {
 	default:		number;		// 0..255, outside its rectangle
 	disabled:		boolean;	// it is there, but not applied
 	inverted:		boolean;
+	unlinked?:		boolean;	// it stays where it is when the layer is moved (its position is always the canvas's)
 	density?:		number;		// 0..255: how much it hides of what it hides (255, all of it, if not given)
 	feather?:		number;		// how soft its edges are, in pixels (none if not given)
 	getPixels(): Promise<Samples>;	// width x height of them, the first row on top
@@ -327,10 +457,19 @@ function subPlane(image: Image, name: PlaneName): Plane | undefined {
 	}
 }
 
+// A plane of an image: its own, one within another of its planes, or (a Y of values with none) the values seen through their window
+function planeOf(image: Image, name: PlaneName): Plane | undefined {
+	const V = image.planes.V;
+	return image.planes[name] ?? subPlane(image, name) ?? (name === 'Y' && V?.getPixels ? {
+		width: V.width, height: V.height,
+		getPixels: async options => windowed(await V.getPixels!(options), V.window, options.array ?? Uint8Array),
+	} : undefined);
+}
+
 function getPlanes<T extends PlaneName[]>(image: Image, names: T) {
 	const result: Plane[] = [];
 	for (const name of names) {
-		const plane = image.planes[name] ?? subPlane(image, name);
+		const plane = planeOf(image, name);
 		if (!plane)
 			return;
 		result.push(plane);
@@ -344,7 +483,7 @@ const LUMA = {
 };
 
 export async function getPixels(image: Image, options: Options, unpalette?: (color: number) => [number, number, number]): Promise<Result> {
-	const plane = image.planes[options.plane] ?? subPlane(image, options.plane);
+	const plane = planeOf(image, options.plane);
 	if (plane)
 		return {plane: options.plane, width: plane.width, height: plane.height, pixels: await plane.getPixels!(options)};
 
@@ -452,27 +591,44 @@ const FALLBACK: Record<SavePlane, SavePlane[]> = {
 
 // the image `layer` of an image is (itself if it has no layers of their own)
 const layerOf = (image: Image, layer: number) => image.depth && image.getLayer(layer) || image;
+// what a format of one picture writes of an image, or a format of pages its `layer`: a picture of layers is itself (its own
+// planes, which the layers make), one of pages or frames only its first
+const sourceOf = (image: Image, layer?: number) => layer !== undefined ? layerOf(image, layer) : Object.keys(image.planes).length ? image : layerOf(image, 0);
 
-// What `layer` of an image holds as it is: palette indices (without alpha), grey or colour, each with alpha or not
-export function ownPlane(image: Image, layer = 0): SavePlane {
-	const source	= layerOf(image, layer);
+// The pixels of a picture of layers (not its layers one above another, which its getPixels gives) or of anything else
+async function picturePixels(image: Image, options: Options) {
+	return image.depth && options.layer === undefined && Object.keys(image.planes).length
+		? toArray(await getPixels(image, options, image.unpalette), options.array)
+		: image.getPixels(options);
+}
+
+// What an image (or `layer` of it) holds as it is: palette indices (without alpha), grey (or values) or colour, each with
+// alpha or not
+export function ownPlane(image: Image, layer?: number): SavePlane {
+	const source	= sourceOf(image, layer);
 	const names		= Object.keys(source.planes);
 	const alpha		= names.some(n => n.endsWith('A'));
 	return source.planes.I && source.unpalette && !alpha ? 'I'
-		: names.every(n => n === 'Y' || n === 'A' || n === 'YA') ? (alpha ? 'YA' : 'Y')
+		: names.every(n => n === 'Y' || n === 'V' || n === 'A' || n === 'YA') ? (alpha ? 'YA' : 'Y')
 		: alpha ? 'RGBA' : 'RGB';
 }
 
-// `layer` of an image as the first of `planes` that holds it as it is (indices with its palette, grey, colour, either with
-// alpha), else as the nearest a format can store; 16-bit samples when `deep` and the image has more than 8 bits of them
+// whether an image's colour is linear light (HDR), not sRGB
+export const isLinear = (image: Image) => Object.values(image.planes).some(p => p?.linear);
+
+// An image (or `layer` of it, for a format of pages or frames) as the first of `planes` that holds it as it is (indices
+// with its palette, grey, colour, either with alpha), else as the nearest a format can store: 16-bit samples when `deep`
+// and the image has more than 8 bits of them; linear colour as it is when `float`, else made sRGB
+export async function saveable<P extends SavePlane>(image: Image, planes: P[], options: {layer?: number, deep: true, float: true, canvas?: boolean}): Promise<Saveable<P, Uint8Array | Uint16Array | Float32Array>>;
 export async function saveable<P extends SavePlane>(image: Image, planes: P[], options: {layer?: number, deep: true, canvas?: boolean}): Promise<Saveable<P, Uint8Array | Uint16Array>>;
 export async function saveable<P extends SavePlane>(image: Image, planes: P[], options?: {layer?: number, canvas?: boolean}): Promise<Saveable<P>>;
-export async function saveable<P extends SavePlane>(image: Image, planes: P[], {layer = 0, deep = false, canvas = false} = {}): Promise<Saveable<P, Uint8Array | Uint16Array>> {
-	const source	= layerOf(image, layer);
-	const options	= source === image && image.depth ? {layer} : {};
+export async function saveable<P extends SavePlane>(image: Image, planes: P[], {layer, deep = false, float = false, canvas = false}: {layer?: number, deep?: boolean, float?: boolean, canvas?: boolean} = {}): Promise<Saveable<P, Uint8Array | Uint16Array | Float32Array>> {
+	const source	= sourceOf(image, layer);
+	const options	= layer !== undefined && source === image && image.depth ? {layer} : {};
 	const own		= ownPlane(image, layer);
 	const plane		= [own, ...FALLBACK[own]].find((p): p is P => planes.some(q => q === p))!;
-	let {width, height, pixels} = await source.getPixels({...options, plane, array: deep ? Uint16Array : Uint8Array});
+	const linear	= isLinear(source);
+	let {width, height, pixels} = await picturePixels(source, {...options, plane, array: linear ? Float32Array : deep ? Uint16Array : Uint8Array});
 
 	// with `canvas`, a layer smaller than, offset on, or overhanging the image is placed on a canvas of the image's size:
 	// padded with zeros (transparent where there is alpha) and cropped
@@ -486,11 +642,35 @@ export async function saveable<P extends SavePlane>(image: Image, planes: P[], {
 	if (plane === 'I')
 		return {plane, width, height, pixels: Uint8Array.from(pixels), palette: Array.from({length: pixels.reduce((a, b) => Math.max(a, b), 0) + 1}, (_, i) => source.unpalette!(i))};
 
+	if (linear) {
+		if (float)
+			return {plane, width, height, pixels: pixels as Float32Array};
+		const out = deep ? new Uint16Array(pixels.length) : new Uint8Array(pixels.length), max = sampleMax(out), alpha = plane.endsWith('A') ? (plane === 'YA' ? 2 : 4) : 0;
+		for (let i = 0; i < pixels.length; i++)
+			out[i] = toSample((alpha && i % alpha === alpha - 1 ? pixels[i] : gamma(pixels[i])) * max, max);
+		pixels = out;
+	}
+
 	const max = sampleMax(pixels);
 	if (pixels instanceof Uint16Array && pixels.some(v => v % 257))
 		return {plane, width, height, pixels};
 	// (samples that are bytes already, as most are, are only copied)
 	return {plane, width, height, pixels: max === 255 && pixels instanceof Uint8Array ? pixels.slice() : Uint8Array.from(pixels, v => Math.round(v * 255 / max))};
+}
+
+// An image's colour (or grey) as floats in linear light, alpha as it is, for a format that stores HDR: as they are if its
+// samples are linear already, else taken from sRGB
+export async function linearPixels(image: Image, plane: 'RGB' | 'RGBA' | 'Y', layer?: number): Promise<Result & {pixels: Float32Array}> {
+	const source = sourceOf(image, layer);
+	const result = await picturePixels(source, {plane, array: Float32Array, ...layer !== undefined && source === image && image.depth ? {layer} : {}});
+	const pixels = result.pixels as Float32Array;
+	if (!Object.values(source.planes).some(p => p?.linear)) {
+		const alpha = plane === 'RGBA';
+		for (let i = 0; i < pixels.length; i++)
+			if (!alpha || (i & 3) !== 3)
+				pixels[i] = linearise(pixels[i]);
+	}
+	return {...result, pixels};
 }
 
 // The inverse of runLength: `count(b)` is the n of a run of n repeats of one `size`-byte element, minus the n of a
@@ -561,21 +741,10 @@ export function rleEncode(src: Uint8Array, size: number, width: number, repeat: 
 export function lzwEncode(data: ArrayLike<number>, bits: number, tiff = false): Uint8Array {
 	const clear	= 1 << bits, eoi = clear + 1, early = tiff ? 1 : 0;
 	const table	= new Map<number, number>();
-	const out: number[] = [];
-	let size = bits + 1, next = eoi + 1, acc = 0, accBits = 0;
+	const out	= new bin.bit.growingStream(tiff);
+	let size = bits + 1, next = eoi + 1;
 
-	const emit = (code: number) => {
-		if (tiff) {
-			acc = (acc << size) | code;
-			for (accBits += size; accBits >= 8; accBits -= 8)
-				out.push((acc >>> (accBits - 8)) & 255);
-			acc &= (1 << accBits) - 1;
-		} else {
-			acc |= code << accBits;
-			for (accBits += size; accBits >= 8; accBits -= 8, acc >>>= 8)
-				out.push(acc & 255);
-		}
-	};
+	const emit = (code: number) => out.putBits(code, size);
 	// a decoder widens its codes on the entry it would add next, so the encoder does too
 	const widen = () => {
 		if (next + early < 4096 && next + early >= 1 << size)
@@ -606,9 +775,7 @@ export function lzwEncode(data: ArrayLike<number>, bits: number, tiff = false): 
 	emit(prefix);
 	widen();
 	emit(eoi);
-	if (accBits)
-		out.push(tiff ? (acc << (8 - accBits)) & 255 : acc);
-	return Uint8Array.from(out);
+	return out.terminate();
 }
 
 // The inverse of lzwEncode, `size` being the expected output length (the buffer grows if it is exceeded)
@@ -618,24 +785,13 @@ export function lzwDecode(data: Uint8Array, bits: number, tiff = false, size = d
 	const suffix	= new Uint8Array(4096);
 	const stack		= new Uint8Array(4096);
 	let out			= new Uint8Array(size);
-	let length = 0, codeSize = bits + 1, next = eoi + 1, prev = -1, first = 0, acc = 0, accBits = 0, pos = 0;
+	const s			= new bin.bit.stream(data, tiff);
+	let length = 0, codeSize = bits + 1, next = eoi + 1, prev = -1, first = 0;
 
 	for (let i = 0; i < clear; i++)
 		suffix[i] = i;
 
-	const read = () => {
-		for (; accBits < codeSize && pos < data.length; accBits += 8)
-			acc = tiff ? (acc << 8) | data[pos++] : acc | data[pos++] << accBits;
-		if (accBits < codeSize)
-			return -1;
-		accBits -= codeSize;
-		const code = tiff ? (acc >>> accBits) & ((1 << codeSize) - 1) : acc & ((1 << codeSize) - 1);
-		if (tiff)
-			acc &= (1 << accBits) - 1;
-		else
-			acc >>>= codeSize;
-		return code;
-	};
+	const read = () => s.remaining() < codeSize ? -1 : s.getBits(codeSize);
 
 	for (let code; (code = read()) !== eoi && code >= 0;) {
 		if (code === clear) {

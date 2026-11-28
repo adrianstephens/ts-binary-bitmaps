@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, Options, Result, saveable, clamp8} from './common.js';
+import {Image, Options, Result, saveable, clamp8, toArray} from './common.js';
 import * as vp8 from './vp8.js';
 
 const u16	= bin.UINT16_LE;
@@ -159,118 +159,47 @@ function uncrossColor(p: number, m: number) {
 // decoding
 //-----------------------------------------------------------------------------
 
-// a prefix code (of at most 15 bits) with its bits reversed, as they are read: the first in the lowest bit
-function reversed(code: number, len: number) {
-	let r = 0;
-	for (let i = 0; i < len; i++, code >>= 1)
-		r = r << 1 | (code & 1);
-	return r;
-}
-
-// A prefix code's lookup on the next ROOT_BITS bits: an entry is a symbol << 5 | its length, or for longer codes, the
-// offset of a second table << 5 | 16 | its bits. A code of one symbol takes no bits.
-const ROOT_BITS = 8;
-
-function prefixCode(lengths: ArrayLike<number>): Uint32Array {
+// A prefix code: one of one symbol takes no bits, and any other must be complete
+function prefixCode(lengths: ArrayLike<number>) {
 	const symbols = Array.from(lengths, (len, s) => len ? s : -1).filter(s => s >= 0);
 	if (symbols.length <= 1)
-		return new Uint32Array(1 << ROOT_BITS).fill((symbols[0] ?? 0) << 5);
-
-	const count = new Array<number>(16).fill(0);
-	symbols.forEach(s => count[lengths[s]]++);
-	if (count.reduce((sum, n, len) => sum + n * (1 << (15 - len)), 0) !== 1 << 15)
+		return bin.bit.PrefixCode.only(symbols[0] ?? 0);
+	const code = new bin.bit.PrefixCode(lengths, false);
+	if (!code.complete)
 		throw new Error('WebP: invalid prefix code');
-
-	const next = [0];
-	for (let len = 1, code = 0; len <= 15; len++)
-		next[len] = code = (code + count[len - 1]) << 1;
-	const codes = symbols.map(s => ({s, len: lengths[s], rev: reversed(next[lengths[s]]++, lengths[s])}));
-
-	const subBits = new Uint8Array(1 << ROOT_BITS);
-	for (const {len, rev} of codes) {
-		if (len > ROOT_BITS)
-			subBits[rev & ((1 << ROOT_BITS) - 1)] = Math.max(subBits[rev & ((1 << ROOT_BITS) - 1)], len - ROOT_BITS);
-	}
-	const offsets	= new Uint32Array(1 << ROOT_BITS);
-	let size		= 1 << ROOT_BITS;
-	subBits.forEach((bits, i) => {
-		if (bits) {
-			offsets[i] = size;
-			size += 1 << bits;
-		}
-	});
-
-	const table = new Uint32Array(size);
-	subBits.forEach((bits, i) => bits && (table[i] = offsets[i] << 5 | 16 | bits));
-	for (const {s, len, rev} of codes) {
-		if (len <= ROOT_BITS) {
-			for (let i = rev; i < 1 << ROOT_BITS; i += 1 << len)
-				table[i] = s << 5 | len;
-		} else {
-			const root = rev & ((1 << ROOT_BITS) - 1);
-			for (let i = rev >>> ROOT_BITS; i < 1 << subBits[root]; i += 1 << (len - ROOT_BITS))
-				table[offsets[root] + i] = s << 5 | len;
-		}
-	}
-	return table;
+	return code;
 }
 
-class LSBReader {
-	private acc		= 0;
-	private count	= 0;
-	constructor(private data: Uint8Array, private pos = 0) {}
+type BitReader = bin.bit.sync_stream;
+type PrefixCode = bin.bit.PrefixCode;
 
-	private fill() {
-		for (; this.count <= 24; this.count += 8)
-			this.acc |= (this.pos < this.data.length ? this.data[this.pos++] : 0) << this.count;
-	}
-	private skip(n: number) {
-		this.acc >>>= n;
-		this.count -= n;
-	}
-	bits(n: number) {
-		this.fill();
-		const v = this.acc & ((1 << n) - 1);
-		this.skip(n);
-		return v;
-	}
-	symbol(table: Uint32Array) {
-		this.fill();
-		let e = table[this.acc & ((1 << ROOT_BITS) - 1)];
-		if (e & 16)
-			e = table[(e >>> 5) + ((this.acc >>> ROOT_BITS) & ((1 << (e & 15)) - 1))];
-		this.skip(e & 15);
-		return e >>> 5;
-	}
-}
-
-function readCode(br: LSBReader, size: number): Uint32Array {
+function readCode(br: BitReader, size: number): PrefixCode {
 	const lengths = new Uint8Array(size);
-	if (br.bits(1)) {
+	if (br.getBits(1)) {
 		// one or two symbols, the first of 1 or 8 bits
-		const two = br.bits(1);
-		lengths[br.bits(br.bits(1) ? 8 : 1)] = 1;
+		const two = br.getBits(1);
+		lengths[br.getBits(br.getBits(1) ? 8 : 1)] = 1;
 		if (two)
-			lengths[br.bits(8)] = 1;
+			lengths[br.getBits(8)] = 1;
 		return prefixCode(lengths);
 	}
 
 	const lengthLengths = new Uint8Array(19);
-	const num = br.bits(4) + 4;
+	const num = br.getBits(4) + 4;
 	for (let i = 0; i < num; i++)
-		lengthLengths[CODE_LENGTH_ORDER[i]] = br.bits(3);
+		lengthLengths[CODE_LENGTH_ORDER[i]] = br.getBits(3);
 	const lengthCode = prefixCode(lengthLengths);
 
 	// lengths 0-15, or 16 repeating the last that wasn't 0, 17 and 18 repeating 0, until the symbols or the lengths run out
-	let max = br.bits(1) ? 2 + br.bits(2 + 2 * br.bits(3)) : size;
+	let max = br.getBits(1) ? 2 + br.getBits(2 + 2 * br.getBits(3)) : size;
 	for (let s = 0, prev = 8; s < size && max-- > 0;) {
-		const len = br.symbol(lengthCode);
+		const len = lengthCode.read(br);
 		if (len < 16) {
 			lengths[s++] = len;
 			if (len)
 				prev = len;
 		} else {
-			const repeat = br.bits(CODE_LENGTH_EXTRA[len - 16]) + CODE_LENGTH_OFFSET[len - 16];
+			const repeat = br.getBits(CODE_LENGTH_EXTRA[len - 16]) + CODE_LENGTH_OFFSET[len - 16];
 			lengths.fill(len === 16 ? prev : 0, s, s += repeat);
 		}
 	}
@@ -278,11 +207,11 @@ function readCode(br: LSBReader, size: number): Uint32Array {
 }
 
 // a length or distance from its prefix code and the extra bits after it
-function copyValue(br: LSBReader, prefix: number) {
+function copyValue(br: BitReader, prefix: number) {
 	if (prefix < 4)
 		return prefix + 1;
 	const extra = (prefix - 2) >> 1;
-	return ((2 + (prefix & 1)) << extra) + br.bits(extra) + 1;
+	return ((2 + (prefix & 1)) << extra) + br.getBits(extra) + 1;
 }
 
 function planeDistance(width: number, code: number) {
@@ -294,14 +223,14 @@ function planeDistance(width: number, code: number) {
 
 // The argb pixels of an entropy coded image, with a code group per block of `meta` where it has them (only the main
 // image may)
-function decodePixels(br: LSBReader, width: number, height: number, main: boolean): Uint32Array {
-	const cacheBits = br.bits(1) ? br.bits(4) : 0;
+function decodePixels(br: BitReader, width: number, height: number, main: boolean): Uint32Array {
+	const cacheBits = br.getBits(1) ? br.getBits(4) : 0;
 	if (cacheBits > 11)
 		throw new Error(`WebP: colour cache of ${cacheBits} bits`);
 
 	let metaBits = 0, meta: Uint32Array | undefined;
-	if (main && br.bits(1)) {
-		metaBits	= br.bits(3) + 2;
+	if (main && br.getBits(1)) {
+		metaBits	= br.getBits(3) + 2;
 		meta		= decodePixels(br, subSize(width, metaBits), subSize(height, metaBits), false).map(p => (p >> 8) & 0xffff);
 	}
 	const metaWidth	= subSize(width, metaBits);
@@ -312,13 +241,13 @@ function decodePixels(br: LSBReader, width: number, height: number, main: boolea
 	const cache	= new Uint32Array(cacheSize);
 	for (let pos = 0, cached = 0; pos < out.length;) {
 		const group = meta ? groups[meta[((pos / width | 0) >> metaBits) * metaWidth + ((pos % width) >> metaBits)]] : groups[0];
-		const g = br.symbol(group[Code.Green]);
+		const g = group[Code.Green].read(br);
 		if (g < 256) {
-			const r = br.symbol(group[Code.Red]), b = br.symbol(group[Code.Blue]), a = br.symbol(group[Code.Alpha]);
+			const r = group[Code.Red].read(br), b = group[Code.Blue].read(br), a = group[Code.Alpha].read(br);
 			out[pos++] = (a << 24 | r << 16 | g << 8 | b) >>> 0;
 		} else if (g < 256 + NUM_LENGTH_CODES) {
 			const length	= copyValue(br, g - 256);
-			const dist		= planeDistance(width, copyValue(br, br.symbol(group[Code.Distance])));
+			const dist		= planeDistance(width, copyValue(br, group[Code.Distance].read(br)));
 			for (const end = Math.min(out.length, pos + length); pos < end; pos++)
 				out[pos] = out[pos - dist];
 		} else {
@@ -333,14 +262,14 @@ function decodePixels(br: LSBReader, width: number, height: number, main: boolea
 }
 
 // A main image: its transforms, each undone in the reverse of the order they came
-function decodeImage(br: LSBReader, width: number, height: number): Uint32Array {
+function decodeImage(br: BitReader, width: number, height: number): Uint32Array {
 	const undo: ((pixels: Uint32Array) => Uint32Array)[] = [];
 	let xsize = width;
-	while (br.bits(1)) {
-		const type = br.bits(2), w = xsize;
+	while (br.getBits(1)) {
+		const type = br.getBits(2), w = xsize;
 		switch (type) {
 			case Transform.Predictor: {
-				const bits	= br.bits(3) + 2;
+				const bits	= br.getBits(3) + 2;
 				const modes	= decodePixels(br, subSize(w, bits), subSize(height, bits), false);
 				undo.push(pixels => {
 					for (let y = 0, i = 0; y < height; y++) {
@@ -352,7 +281,7 @@ function decodeImage(br: LSBReader, width: number, height: number): Uint32Array 
 				break;
 			}
 			case Transform.CrossColor: {
-				const bits	= br.bits(3) + 2;
+				const bits	= br.getBits(3) + 2;
 				const bw	= subSize(w, bits);
 				const mults	= decodePixels(br, bw, subSize(height, bits), false);
 				undo.push(pixels => pixels.map((p, i) => uncrossColor(p, mults[((i / w | 0) >> bits) * bw + ((i % w) >> bits)])));
@@ -365,7 +294,7 @@ function decodeImage(br: LSBReader, width: number, height: number): Uint32Array 
 				}));
 				break;
 			case Transform.ColorIndexing: {
-				const n			= br.bits(8) + 1;
+				const n			= br.getBits(8) + 1;
 				const bits		= n > 16 ? 0 : n > 4 ? 1 : n > 2 ? 2 : 3;
 				const palette	= decodePixels(br, n, 1, false);
 				for (let i = 1; i < n; i++)
@@ -398,14 +327,14 @@ function vp8lHeader(data: Uint8Array): VP8LHeader {
 
 function decodeVP8L(data: Uint8Array) {
 	const header = vp8lHeader(data);
-	return {...header, argb: decodeImage(new LSBReader(data, 5), header.width, header.height)};
+	return {...header, argb: decodeImage(new bin.bit.stream(data.subarray(5)), header.width, header.height)};
 }
 */
 // An ALPH chunk's alpha: raw or a lossless image's green, each row then unfiltered (each sample a difference from the
 // one to its left, above it, or the gradient there)
 function decodeAlpha(header: {compression: number, filter: number}, data: Uint8Array, width: number, height: number): Uint8Array {
 	const alpha = header.compression
-		? Uint8Array.from(decodeImage(new LSBReader(data), width, height), p => (p >> 8) & 255)
+		? Uint8Array.from(decodeImage(new bin.bit.stream(data), width, height), p => (p >> 8) & 255)
 		: data.slice(0, width * height);
 	for (let y = 0, i = 0; y < height; y++) {
 		for (let x = 0; x < width; x++, i++) {
@@ -424,8 +353,14 @@ function decodeAlpha(header: {compression: number, filter: number}, data: Uint8A
 interface Frame {
 	width:	number;
 	height:	number;
-	rgba:	Uint8Array;
+	rgba:	() => Uint8Array;
 	alpha:	boolean;
+	lossy?:	Lossy;
+}
+// a lossy frame as it is decoded, before it is made RGB
+interface Lossy {
+	yuv:	vp8.YUV;
+	alpha?:	Uint8Array;
 }
 
 // A frame from its chunks: VP8L, or VP8 with an ALPH before it or not
@@ -433,7 +368,7 @@ function decodeFrame(chunks: WebPChunk[]): Frame {
 	const lossless = chunks.find(c => c.type === 'VP8L');
 	if (lossless) {
 		const {width, height, alpha} = lossless;//decodeVP8L(lossless.data);
-		const argb = decodeImage(new LSBReader(lossless.data), width, height);
+		const argb = decodeImage(new bin.bit.stream(lossless.data), width, height);
 		const rgba = new Uint8Array(width * height * 4);
 		argb.forEach((p, i) => {
 			rgba[i * 4 + 0] = p >> 16;
@@ -441,7 +376,7 @@ function decodeFrame(chunks: WebPChunk[]): Frame {
 			rgba[i * 4 + 2] = p;
 			rgba[i * 4 + 3] = p >>> 24;
 		});
-		return {width, height, rgba, alpha};
+		return {width, height, rgba: () => rgba, alpha};
 
 	} else {
 		const lossy = chunks.find(c => c.type === 'VP8 ');
@@ -449,12 +384,15 @@ function decodeFrame(chunks: WebPChunk[]): Frame {
 			throw new Error('WebP: no image data');
 		const yuv	= vp8.decode(lossy.data);
 		const {width, height} = yuv;
-		const rgba	= new Uint8Array(width * height * 4).fill(255);
-		vp8.toRGB(yuv, rgba, 4);
 		const alph	= chunks.find(c => c.type === 'ALPH');
-		if (alph)
-			decodeAlpha(alph.header, alph.data, width, height).forEach((a, i) => rgba[i * 4 + 3] = a);
-		return {width, height, rgba, alpha: !!alph};
+		const alpha	= alph && decodeAlpha(alph.header, alph.data, width, height);
+		const rgba	= () => {
+			const out = new Uint8Array(width * height * 4).fill(255);
+			vp8.toRGB(yuv, out, 4);
+			alpha?.forEach((a, i) => out[i * 4 + 3] = a);
+			return out;
+		};
+		return {width, height, rgba, alpha: !!alph, lossy: {yuv, alpha}};
 	}
 }
 
@@ -477,117 +415,45 @@ function blend(src: Uint8Array, s: number, dst: Uint8Array, d: number) {
 // encoding (lossless)
 //-----------------------------------------------------------------------------
 
-class LSBWriter {
-	private buf		= new Uint8Array(4096);
-	private pos		= 0;
-	private acc		= 0;
-	private count	= 0;
-
-	private byte(b: number) {
-		if (this.pos === this.buf.length) {
-			const grown = new Uint8Array(this.buf.length * 2);
-			grown.set(this.buf);
-			this.buf = grown;
-		}
-		this.buf[this.pos++] = b;
-	}
-	// (at most 24 bits)
-	put(v: number, n: number) {
-		this.acc |= v << this.count;
-		for (this.count += n; this.count >= 8; this.count -= 8, this.acc >>>= 8)
-			this.byte(this.acc & 255);
-	}
-	finish() {
-		if (this.count)
-			this.byte(this.acc & 255);
-		return this.buf.slice(0, this.pos);
-	}
-}
-
-// Code lengths no longer than `limit` for symbols seen `counts` times, by Huffman's method with the rarest counts raised
-// until they fit
-function codeLengths(counts: ArrayLike<number>, limit: number): Uint8Array {
-	const lengths	= new Uint8Array(counts.length);
-	const used		= Array.from(counts, (n, s) => n ? s : -1).filter(s => s >= 0);
-	if (used.length === 1)
-		lengths[used[0]] = 1;
-	if (used.length < 2)
-		return lengths;
-
-	for (let floor = 1; ; floor *= 2) {
-		const leaves	= used.map(s => ({s, w: Math.max(counts[s], floor)})).sort((a, b) => a.w - b.w);
-		const weight	= leaves.map(l => l.w);
-		const parent: number[] = [];
-		// leaves in order of weight, then the nodes they make, which are made in order of weight too
-		let leaf = 0, node = leaves.length;
-		const smallest = () => leaf < leaves.length && (node >= weight.length || weight[leaf] <= weight[node]) ? leaf++ : node++;
-		while (weight.length < 2 * leaves.length - 1) {
-			const a = smallest(), b = smallest();
-			parent[a] = parent[b] = weight.length;
-			weight.push(weight[a] + weight[b]);
-		}
-		const depth = new Array<number>(weight.length).fill(0);
-		for (let i = weight.length - 2; i >= 0; i--)
-			depth[i] = depth[parent[i]] + 1;
-		if (depth.every(d => d <= limit)) {
-			leaves.forEach(({s}, i) => lengths[s] = depth[i]);
-			return lengths;
-		}
-	}
-}
-
-// the codes to write for each symbol, bit reversed as they are read: none for a code of one symbol
 interface PrefixCodes {
-	codes:	Uint16Array;
+	codes:	Uint32Array;
 	bits:	Uint8Array;
 }
 
+// (a code of one symbol takes no bits)
 function canonical(lengths: Uint8Array): PrefixCodes {
-	const codes = new Uint16Array(lengths.length), bits = new Uint8Array(lengths.length);
-	if (lengths.filter(len => len).length > 1) {
-		const count = new Array<number>(16).fill(0);
-		lengths.forEach(len => count[len]++);
-		count[0] = 0;
-		const next = [0];
-		for (let len = 1, code = 0; len <= 15; len++)
-			next[len] = code = (code + count[len - 1]) << 1;
-		lengths.forEach((len, s) => {
-			if (len) {
-				codes[s]	= reversed(next[len]++, len);
-				bits[s]		= len;
-			}
-		});
-	}
-	return {codes, bits};
+	return lengths.filter(len => len).length > 1
+		? {codes: bin.bit.canonicalCodes(lengths, false), bits: lengths}
+		: {codes: new Uint32Array(lengths.length), bits: new Uint8Array(lengths.length)};
 }
 
-function putSymbol(bw: LSBWriter, code: PrefixCodes, s: number) {
-	bw.put(code.codes[s], code.bits[s]);
+function putSymbol(bw: bin.bit.growingStream, code: PrefixCodes, s: number) {
+	bw.putBits(code.codes[s], code.bits[s]);
 }
 
 // A prefix code for symbols seen `counts` times, as a simple code if it has at most two symbols below 256
-function writeCode(bw: LSBWriter, counts: ArrayLike<number>): PrefixCodes {
+function writeCode(bw: bin.bit.growingStream, counts: ArrayLike<number>): PrefixCodes {
 	const used = Array.from(counts, (n, s) => n ? s : -1).filter(s => s >= 0);
 	if (used.length <= 2 && used.every(s => s < 256)) {
 		const [first = 0, second] = used;
-		bw.put(1, 1);
-		bw.put(used.length === 2 ? 1 : 0, 1);
+		bw.putBits(1, 1);
+		bw.putBits(used.length === 2 ? 1 : 0, 1);
 		if (first < 2) {
-			bw.put(0, 1);
-			bw.put(first, 1);
+			bw.putBits(0, 1);
+			bw.putBits(first, 1);
 		} else {
-			bw.put(1, 1);
-			bw.put(first, 8);
+			bw.putBits(1, 1);
+			bw.putBits(first, 8);
 		}
 		if (second !== undefined)
-			bw.put(second, 8);
+			bw.putBits(second, 8);
 		const lengths = new Uint8Array(counts.length);
 		used.forEach(s => lengths[s] = 1);
 		return canonical(lengths);
 	}
 
 	// the lengths as 0-15 themselves, 16 for 3-6 more of the last, 17 for 3-10 zeros, 18 for 11-138
-	const lengths	= codeLengths(counts, 15);
+	const lengths	= bin.bit.codeLengths(counts, 15);
 	const tokens: [number, number, number][] = [];
 	for (let i = 0; i < lengths.length;) {
 		const v = lengths[i];
@@ -613,18 +479,18 @@ function writeCode(bw: LSBWriter, counts: ArrayLike<number>): PrefixCodes {
 
 	const tokenCounts	= new Array<number>(19).fill(0);
 	tokens.forEach(([t]) => tokenCounts[t]++);
-	const tokenLengths	= codeLengths(tokenCounts, 7);
+	const tokenLengths	= bin.bit.codeLengths(tokenCounts, 7);
 	const num			= Math.max(4, CODE_LENGTH_ORDER.findLastIndex(t => tokenLengths[t]) + 1);
-	bw.put(0, 1);
-	bw.put(num - 4, 4);
+	bw.putBits(0, 1);
+	bw.putBits(num - 4, 4);
 	for (let i = 0; i < num; i++)
-		bw.put(tokenLengths[CODE_LENGTH_ORDER[i]], 3);
-	bw.put(0, 1);		// lengths for the whole alphabet
+		bw.putBits(tokenLengths[CODE_LENGTH_ORDER[i]], 3);
+	bw.putBits(0, 1);		// lengths for the whole alphabet
 
 	const tokenCode = canonical(tokenLengths);
 	for (const [t, bits, extra] of tokens) {
 		putSymbol(bw, tokenCode, t);
-		bw.put(extra, bits);
+		bw.putBits(extra, bits);
 	}
 	return canonical(lengths);
 }
@@ -724,7 +590,7 @@ function walk(argb: Uint32Array, width: number, refs: Refs, cacheBits: number, e
 }
 
 // An entropy coded image, with whichever colour cache makes it smallest
-function writePixels(bw: LSBWriter, argb: Uint32Array, width: number, main: boolean) {
+function writePixels(bw: bin.bit.growingStream, argb: Uint32Array, width: number, main: boolean) {
 	const refs = backwardRefs(argb);
 	const histograms = (cacheBits: number) => {
 		const counts = ALPHABETS.map((n, i) => new Uint32Array(i === Code.Green ? n + (cacheBits ? 1 << cacheBits : 0) : n));
@@ -732,20 +598,20 @@ function writePixels(bw: LSBWriter, argb: Uint32Array, width: number, main: bool
 		return counts;
 	};
 	const cost = (counts: Uint32Array[]) => counts.reduce((sum, c) => {
-		const lengths = codeLengths(c, 15);
+		const lengths = bin.bit.codeLengths(c, 15);
 		return sum + c.reduce((n, k, s) => n + k * lengths[s], 0) + (c.length >> 2);
 	}, 0);
 	const [cacheBits, counts] = [0, 4, 6, 8, 10].map(bits => [bits, histograms(bits)] as const).reduce((a, b) => cost(b[1]) < cost(a[1]) ? b : a);
 
-	bw.put(cacheBits ? 1 : 0, 1);
+	bw.putBits(cacheBits ? 1 : 0, 1);
 	if (cacheBits)
-		bw.put(cacheBits, 4);
+		bw.putBits(cacheBits, 4);
 	if (main)
-		bw.put(0, 1);		// one code group for the whole image
+		bw.putBits(0, 1);		// one code group for the whole image
 	const codes = counts.map(c => writeCode(bw, c));
 	walk(argb, width, refs, cacheBits, (code, s, bits = 0, extra = 0) => {
 		putSymbol(bw, codes[code], s);
-		bw.put(extra, bits);
+		bw.putBits(extra, bits);
 	});
 }
 
@@ -754,13 +620,13 @@ const PREDICTOR_BITS = 4;
 // The image with a palette of its colours, if it has no more than 256, its indices packed as tightly as their number
 // allows; else with green subtracted from red and blue, and each pixel less the best of the predictors for its block
 function encodeVP8L(argb: Uint32Array, width: number, height: number): Uint8Array {
-	const bw	= new LSBWriter();
+	const bw	= new bin.bit.growingStream();
 	//const alpha	= argb.some(p => p >>> 24 !== 255);
-	//bw.put(0x2f, 8);
-	//bw.put(width - 1, 14);
-	//bw.put(height - 1, 14);
-	//bw.put(alpha ? 1 : 0, 1);
-	//bw.put(0, 3);
+	//bw.putBits(0x2f, 8);
+	//bw.putBits(width - 1, 14);
+	//bw.putBits(height - 1, 14);
+	//bw.putBits(alpha ? 1 : 0, 1);
+	//bw.putBits(0, 3);
 
 	const colours = new Set<number>();
 	for (let i = 0; i < argb.length && colours.size <= 256; i++)
@@ -772,9 +638,9 @@ function encodeVP8L(argb: Uint32Array, width: number, height: number): Uint8Arra
 		const index		= new Map(Array.from(palette, (c, i) => [c, i]));
 		const n			= palette.length;
 		const bits		= n > 16 ? 0 : n > 4 ? 1 : n > 2 ? 2 : 3;
-		bw.put(1, 1);
-		bw.put(Transform.ColorIndexing, 2);
-		bw.put(n - 1, 8);
+		bw.putBits(1, 1);
+		bw.putBits(Transform.ColorIndexing, 2);
+		bw.putBits(n - 1, 8);
 		writePixels(bw, palette.map((c, i) => i ? subPixels(c, palette[i - 1]) : c), n, false);
 		xsize	= subSize(width, bits);
 		main	= new Uint32Array(xsize * height).fill(0xff000000);
@@ -783,8 +649,8 @@ function encodeVP8L(argb: Uint32Array, width: number, height: number): Uint8Arra
 			main[(i / width | 0) * xsize + (x >> bits)] |= index.get(p)! << (8 + (x & ((1 << bits) - 1)) * (8 >> bits));
 		});
 	} else {
-		bw.put(1, 1);
-		bw.put(Transform.SubtractGreen, 2);
+		bw.putBits(1, 1);
+		bw.putBits(Transform.SubtractGreen, 2);
 		const green = argb.map(p => {
 			const g = (p >> 8) & 255;
 			return ((p & 0xff00ff00) | (((p >> 16) - g) & 255) << 16 | ((p - g) & 255)) >>> 0;
@@ -819,15 +685,15 @@ function encodeVP8L(argb: Uint32Array, width: number, height: number): Uint8Arra
 				}
 			}
 		}
-		bw.put(1, 1);
-		bw.put(Transform.Predictor, 2);
-		bw.put(PREDICTOR_BITS - 2, 3);
+		bw.putBits(1, 1);
+		bw.putBits(Transform.Predictor, 2);
+		bw.putBits(PREDICTOR_BITS - 2, 3);
 		writePixels(bw, modes, bwidth, false);
 		main = green.map((p, i) => subPixels(p, predict(predictorAt(modes, PREDICTOR_BITS, width, i % width, i / width | 0), green, i, width)));
 	}
-	bw.put(0, 1);
+	bw.putBits(0, 1);
 	writePixels(bw, main, xsize, true);
-	return bw.finish();
+	return bw.terminate();
 }
 
 //-----------------------------------------------------------------------------
@@ -836,15 +702,36 @@ function encodeVP8L(argb: Uint32Array, width: number, height: number): Uint8Arra
 
 const DEFAULT_DURATION = 100;	// milliseconds, for layers that aren't WebP frames
 
-// RGBA, or RGB without its alpha
-function planeOf(width: number, height: number, rgba: Uint8Array, alpha: boolean) {
-	const pixels = alpha ? rgba : rgba.filter((_, i) => (i & 3) !== 3);
-	return {[alpha ? 'RGBA' : 'RGB']: {width, height, getPixels: async () => pixels}};
+// RGBA, or RGB without its alpha (made the first time they are asked for)
+function planeOf(width: number, height: number, rgba: () => Uint8Array, alpha: boolean) {
+	let pixels: Uint8Array | undefined;
+	return {[alpha ? 'RGBA' : 'RGB']: {width, height, getPixels: async () => pixels ??= alpha ? rgba() : rgba().filter((_, i) => (i & 3) !== 3)}};
 }
 
+// a lossy frame's Y, Cb and Cr, cropped to the picture (chroma half of it each way, rounded up), and A if it has one
+function yuvPlanes({yuv: {width, height, stride, uvStride, y, u, v}, alpha}: Lossy) {
+	const cw = (width + 1) >> 1, ch = (height + 1) >> 1;
+	const crop = (plane: Uint8Array, w: number, h: number, s: number) => ({width: w, height: h, getPixels: async () => {
+		const samples = new Uint8Array(w * h);
+		for (let r = 0; r < h; r++)
+			samples.set(plane.subarray(r * s, r * s + w), r * w);
+		return samples;
+	}});
+	return {Y: crop(y, width, height, stride), Cb: crop(u, cw, ch, uvStride), Cr: crop(v, cw, ch, uvStride), ...alpha ? {A: {width, height, getPixels: async () => alpha}} : {}};
+}
+
+// Its planes: RGBA, or RGB without its alpha; or a lossy frame's Y, Cb and Cr (and A), which libwebp's arithmetic makes RGB (getPixels)
 export class WebPFrame extends Image {
-	constructor(width: number, height: number, rgba: Uint8Array, alpha: boolean, public duration: number) {
-		super('2d', width, height, planeOf(width, height, rgba, alpha));
+	constructor(width: number, height: number, private rgba: () => Uint8Array, alpha: boolean, public duration: number, lossy?: Lossy) {
+		super('2d', width, height, lossy ? yuvPlanes(lossy) : planeOf(width, height, rgba, alpha));
+		if (lossy)
+			this.colour = {kind: 'vp8'};
+	}
+	async getPixels(options: Options): Promise<Result> {
+		if (this.colour?.kind !== 'vp8' || (options.plane !== 'RGB' && options.plane !== 'RGBA'))
+			return super.getPixels(options);
+		const rgba = this.rgba();
+		return toArray({plane: options.plane, width: this.width, height: this.height, pixels: options.plane === 'RGBA' ? rgba : rgba.filter((_, i) => (i & 3) !== 3)}, options.array);
 	}
 }
 
@@ -854,12 +741,16 @@ export class WebP extends Image {
 
 	constructor(width: number, height: number, frames: WebPFrame[], loops?: number) {
 		super(frames.length > 1 ? '2d-array' : '2d', width, height, frames[0].planes);
+		this.first	= frames[0];
+		this.colour	= frames[0].colour;
 		if (frames.length > 1) {
 			this.depth	= frames.length;
 			this.frames	= frames;
 			this.loops	= loops;
 		}
 	}
+
+	private first: WebPFrame;
 
 	getLayer(layer: string | number): Image | undefined {
 		return this.frames[+layer];
@@ -875,7 +766,8 @@ export class WebP extends Image {
 				time -= f.duration;
 			}
 		}
-		return super.getPixels(options);
+		// (a picture's is its one frame's)
+		return this.depth ? super.getPixels(options) : this.first.getPixels(options);
 	}
 
 	// whether data starts as a WebP does
@@ -895,11 +787,11 @@ export class WebP extends Image {
 			let prev: WebPChunk & {type: 'ANMF'} | undefined, prevKey = false;
 
 			return new WebP(width, height, chunks.filter(c => c.type === 'ANMF').map(f => {
-				const frame	= decodeFrame(f.data as WebPChunk[]);
+				const frame	= decodeFrame(f.data as WebPChunk[]), rgba = frame.rgba();
 				const key	= !prev || ((!frame.alpha || f.flags.noblend) && full(f)) || (!!prev.flags.dispose && (full(prev) || prevKey));
 				const canvas = key ? new Uint8Array(width * height * 4) : disposed.slice();
 				for (let y = 0; y < frame.height && f.y + y < height; y++) {
-					const row = frame.rgba.subarray(y * frame.width * 4, (y * frame.width + Math.min(frame.width, width - f.x)) * 4);
+					const row = rgba.subarray(y * frame.width * 4, (y * frame.width + Math.min(frame.width, width - f.x)) * 4);
 					canvas.set(row, ((f.y + y) * width + f.x) * 4);
 				}
 				if (prev && !f.flags.noblend && !key) {
@@ -919,12 +811,12 @@ export class WebP extends Image {
 				}
 				prev	= f;
 				prevKey	= key;
-				return new WebPFrame(width, height, canvas, true, f.duration);
+				return new WebPFrame(width, height, () => canvas, true, f.duration);
 			}), chunks.find(c => c.type === 'ANIM')?.loops);
 
 		} else {
-			const {width, height, rgba, alpha} = decodeFrame(chunks);
-			return new WebP(width, height, [new WebPFrame(width, height, rgba, alpha || !!vp8x?.flags.alpha, DEFAULT_DURATION)]);
+			const {width, height, rgba, alpha, lossy} = decodeFrame(chunks);
+			return new WebP(width, height, [new WebPFrame(width, height, rgba, alpha || !!vp8x?.flags.alpha, DEFAULT_DURATION, lossy)]);
 		}
 	}
 
@@ -942,7 +834,7 @@ export class WebP extends Image {
 		}));
 
 		const s = new bin.growingStream();
-		bin.write(s, WebPSpec, {body: {chunks: layers.length === 1 ? [{type: 'VP8L', data: layers[0].data}] : [
+		bin.write(s, WebPSpec, {body: {chunks: layers.length === 1 ? [{type: 'VP8L', ...layers[0], reserved: 0}] : [
 			{type: 'VP8X', flags: {reserved0: 0, animation: 1, xmp: 0, exif: 0, alpha: layers.some(l => l.alpha) ? 1 : 0, icc: 0, reserved: 0}, reserved: 0, width: image.width, height: image.height},
 			{type: 'ANIM', background: 0, loops: image instanceof WebP ? image.loops ?? 0 : 0},
 			...layers.map(({width, height, alpha, duration, data}) => ({

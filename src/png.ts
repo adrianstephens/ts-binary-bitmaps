@@ -310,6 +310,7 @@ export class PNG extends Image {
 		this.planes[PNGPlanes[colorType]!] = {
 			width,
 			height,
+			array: bitDepth === 16 ? Uint16Array : undefined,
 			getPixels: async (options: Options) => {
 				const array = options.array ?? Uint8Array;
 				let out = unpacked.get(array);

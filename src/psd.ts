@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, LayerImage, Options, Result, PlaneName, Samples, getPixels, saveable, sampleMax, rleEncode, rleDecode, Yielder, Cancel} from './common.js';
+import {Image, LayerImage, Options, Result, PlaneName, Samples, getPixels, saveable, sampleMax, readSamples, unpredict, toArray, linearPixels, rleEncode, rleDecode, Yielder, Cancel} from './common.js';
 
 const u8	= bin.UINT8;
 const u16	= bin.UINT16_BE;
@@ -251,6 +251,14 @@ const ImageResource = {
 				kind:				DisplayInfoKind,
 			}),
 		},
+		// the grid's cycle (Photoshop writes 576 for both: a quarter of an inch at 72 dpi, in 1/32 pixels), and the guides: each a
+		// location in 1/32 pixels (an x for a vertical one, a y for a horizontal one), and its direction
+		"GRIDGUIDES": {
+			version:	u32,
+			gridH:		u32,
+			gridV:		u32,
+			guides:		bin.Array(u32, {location: i32, horizontal: bool}),
+		},
 		"CAPTION":				StringResource,
 		"BACKGROUNDCOLOUR":		StringResource,
 		"PRINTFLAGS":			StringResource,
@@ -262,48 +270,20 @@ const ImageResource = {
 		"DUOTONETRANSFER":		StringResource,
 		default: {data: bin.Remainder},
 	})),
+	pad:	bin.Aligned(2, bin.Const(undefined)),	// (the data is padded to an even length, which the size does not count)
 };
 
 type ImageResource = bin.ReadType<typeof ImageResource>;
 
-function readCompressed(spec: bin.Type) {
-	return {
-		to: (data: Uint8Array) => bin.decompress('deflate')(data).then(decompressed =>
-			bin.read(new bin.stream(decompressed), spec)
-		),
-		from: (value: bin.ReadType<typeof spec>) => {
-			const buffer = new bin.growingStream();
-			bin.write(buffer, spec, value);
-			return bin.compress('deflate')(buffer.terminate());
-		}
-	};
-}
+type MaybePromise<T> = T | Promise<T>;
 
-const prediction = {
-	to: (data: bin.typedArray.TypedArray<number>, s: bin.interop._stream) => {
-		const width = s.obj.width;
-		const height = data.length / width;
-		const stride = width * data.constructor.prototype.BYTES_PER_ELEMENT;
-		const out = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-	
-		for (let row = 0; row < height; row++) {
-			const rowStart = row * stride;
-			let prev = 0;
-			for (let x = 0; x < stride; x++) {
-				const value = (out[rowStart + x] + prev) & 0xFF;
-				out[rowStart + x] = value;
-				prev = value;
-			}
-		}
-		return data;
-	},
-	from: (value: bin.typedArray.TypedArray<number>) => value
-};
+// the bytes a row of a channel takes
+const rowBytes = (s: bin.interop._stream) => (s.parent().width * s.parent().depth + 7) >> 3;
 
-// PackBits rows, each as long as the width, as the data of a channel: the byte count of every row, then the rows
+// PackBits rows of bytes as the data of a channel: the byte count of every row, then the rows
 const RLERows: bin.TypeT<Uint8Array> = {
 	get: s => {
-		const {width, height} = s.parent();
+		const {height} = s.parent(), width = rowBytes(s);
 		const lengths = bin.Buffer(height, bin.typedArray.Uint16be).get(s);
 		return bin.typedArray.concatenate(Array.from(lengths, length => {
 			const row = rleDecode(bin.Buffer(length).get(s), 1, width, b => b < 128 ? -(b + 1) : b > 128 ? 257 - b : 0);
@@ -313,31 +293,52 @@ const RLERows: bin.TypeT<Uint8Array> = {
 		}));
 	},
 	put: (s, v) => {
-		const {width, height} = s.parent();
+		const {height} = s.parent(), width = rowBytes(s);
 		const rows = Array.from({length: height}, (_, y) => rleEncode(v.subarray(y * width, (y + 1) * width), 1, width, n => 257 - n));
 		bin.Buffer(height, bin.typedArray.Uint16be).put(s, new bin.typedArray.Uint16be(rows.map(r => r.length)));
 		rows.forEach(r => s.write_view(r));
 	},
 };
 
+// The bytes of a channel (or of the merged image's channels), rows of them, however they are compressed. Zip with prediction
+// differences samples along each row, or for 32 bits each row's bytes after gathering them into planes (TIFF's predictor 3)
 const Pixels = bin.Switch(bin.as(u16, bin.EnumString(Compression)), {
 	Raw: {
-		channelData: bin.FuncType(s => bin.Buffer(s => s.parent().width * s.parent().height,  bin.typedArray.Uint(s.parent().depth)))
+		channelData: bin.Buffer(s => rowBytes(s) * s.parent().height)
 	},
 	RLE: {
 		channelData: RLERows
 	},
 	Zip: {
-		channelData: bin.as(bin.Remainder, readCompressed(
-			bin.FuncType(s => bin.Buffer(s => s.parent().width * s.parent().height,  bin.typedArray.Uint(s.parent().depth)))
-		))
+		channelData: bin.as(bin.Remainder, {
+			to:		(data: Uint8Array) => bin.decompress('deflate')(data),
+			from:	(data: Uint8Array) => bin.compress('deflate')(data),
+		})
 	},
 	ZipPrediction: {
-		channelData: bin.as(bin.Remainder, readCompressed(
-			bin.as(bin.FuncType(s => bin.Buffer(s => s.parent().width * s.parent().height,  bin.typedArray.Uint(s.parent().depth))), prediction)
-		))
+		channelData: bin.as(bin.Remainder, {
+			to:		(data: Uint8Array, s) => {
+				const {depth} = s.parent(), bytes = rowBytes(s);
+				return bin.decompress('deflate')(data).then(d => unpredict(depth === 32 ? 3 : 2, d, bytes, 1, depth, true));
+			},
+			from:	(data: Uint8Array) => bin.compress('deflate')(data),
+		})
 	},
 }, (value: any) => (value.compression ?? "RLE") as keyof typeof Compression);
+
+// a channel's samples from its bytes: bits (1 black) as bytes, bytes, big-endian 16-bit integers, or 32-bit floats
+// (the channel is a promise of one once its data has to be decompressed)
+async function channelSamples(pixels: MaybePromise<{channelData: MaybePromise<Uint8Array>}>, width: number, height: number, depth: number): Promise<Samples> {
+	const bytes = await (await pixels).channelData;
+	if (depth === 1) {
+		const row = (width + 7) >> 3;
+		return Uint8Array.from({length: width * height}, (_, i) => bytes[Math.floor(i / width) * row + ((i % width) >> 3)] & (0x80 >> (i % width & 7)) ? 0 : 255);
+	}
+	return readSamples(bytes, width * height, depth, depth === 32, true);
+}
+// the array a depth's samples are kept in, and whether they are linear (Photoshop's 32 bits are)
+const depthArray	= (depth: number) => depth === 16 ? Uint16Array : depth === 32 ? Float32Array : undefined;
+const depthLinear	= (depth: number) => depth === 32 || undefined;
 
 // rows of 8-bit samples, a channel after another, as the data of a channel (or of the merged image) with its compression
 function codePixels(channelData: Uint8Array, width: number, height: number) {
@@ -360,6 +361,19 @@ const KnotPoint = {y: fixed8_24, x: fixed8_24};
 const BlockPadding: bin.TypeT<Uint8Array | undefined> = {
 	get: s => bin.read(s, bin.Remainder),
 	put: (s, v) => v ? bin.write(s, bin.Buffer(v.length), v) : s.align(4),
+};
+
+// a block's field that only newer files have: there when the block has this many bytes left
+const IfRoom = <T extends bin.Type>(bytes: number, type: T) => bin.Optional((s: bin._stream, v?: unknown) => v !== undefined || (s.remaining() ?? 0) >= bytes, type);
+//const IfRoom = <T extends bin.Type>(bytes: number, type: T) => bin.Try(type);
+
+// what a layer is in a group of layers (type 0 a layer, 1 an open group, 2 a closed one, 3 the hidden end of one, which is below its
+// layers); then the group's blend mode, which may be 'pass' (through) though the record's says 'norm'; then 1 for a scene group
+const SectionDivider = {
+	type:		u32,
+	blend:		IfRoom(8, {signature: bin.Expect(bin.String(4), '8BIM'), key: bin.String(4)}),
+	subType:	IfRoom(4, u32),
+	padding:	BlockPadding,
 };
 
 // the records of a path, each 26 bytes: a selector and what it says. A subpath is its length record then that many knots.
@@ -416,6 +430,8 @@ const LayerBlock = {
 		CgEd:	{version: u32, descriptor: Descriptor, padding: BlockPadding},						// an adjustment layer's settings, as a descriptor (brightness and contrast have them here)
 		blnc:	{cyanRed: bin.Array(3, i16), magentaGreen: bin.Array(3, i16), yellowBlue: bin.Array(3, i16), preserveLuminosity: bool, padding: BlockPadding},	// colour balance: shadows, midtones, highlights
 		lfx2:	{effectsVersion: u32, version: u32, descriptor: Descriptor, padding: BlockPadding},			// the layer's effects (a version of them, then the descriptor as the others have it)
+		lsct:	SectionDivider,
+		lsdk:	SectionDivider,																	// (as some versions write it for a group inside another)
 		TySh:	{																					// a text layer: where its text is, what it says (a descriptor, with the styled runs as EngineData in its `EngineData` item) and how it is warped
 			version:		u16,
 			transform:		bin.Array(6, f64),			// xx, xy, yx, yy, tx, ty
@@ -462,9 +478,9 @@ const LayerMask = {
 	bottom:		i32,
 	right:		i32,
 	default:	u8,
-	flags:		u8,		// 1: its position is relative to the layer, 2: disabled, 4: inverted, 8: drawn from other data (the vector mask), 16: parameters follow
+	flags:		u8,		// 1: not linked to the layer (its position is the canvas's either way), 2: disabled, 4: inverted, 8: drawn from other data (the vector mask), 16: parameters follow
 	parameters:	bin.Optional(s => s.obj.flags & 16, MaskParameters),
-	real:		bin.Optional((s: bin._stream, v?: unknown) => v !== undefined || (s.remaining() ?? 0) >= 18, {
+	real:		IfRoom(18, {
 		flags:		u8,
 		default:	u8,
 		top:		i32,
@@ -667,9 +683,25 @@ async function codePixelsAsync(channelData: Uint8Array, width: number, height: n
 	return out;
 }
 
+// samples of 16 bits (integers) or 32 (floats) as a channel's data: big-endian, zipped
+async function codeDeep(samples: ArrayLike<number>, depth: 16 | 32) {
+	const bytes = new Uint8Array(samples.length * depth / 8), view = new DataView(bytes.buffer);
+	for (let i = 0; i < samples.length; i++) {
+		if (depth === 16)
+			view.setUint16(i * 2, samples[i]);
+		else
+			view.setFloat32(i * 4, samples[i]);
+	}
+	const zipped = await bin.compress('deflate')(bytes);
+	const out = new Uint8Array(2 + zipped.length);
+	new DataView(out.buffer).setUint16(0, Compression.Zip);
+	out.set(zipped, 2);
+	return out;
+}
+
 // interleaved samples as a plane of each channel after another
-function planar(pixels: ArrayLike<number>, channels: number) {
-	const n = pixels.length / channels, out = new Uint8Array(pixels.length);
+function planar<T extends Uint8Array | Uint16Array | Float32Array>(pixels: T, channels: number): T {
+	const n = pixels.length / channels, out = new (pixels.constructor as new (n: number) => T)(pixels.length);
 	for (let c = 0; c < channels; c++)
 		for (let i = 0, o = c * n; i < n; i++)
 			out[o + i] = pixels[i * channels + c];
@@ -743,19 +775,19 @@ export class PSDLayerImage extends LayerImage {
 		const size		= (r: {left: number, top: number, right: number, bottom: number}) => ({width: Math.max(0, r.right - r.left), height: Math.max(0, r.bottom - r.top)});
 		const drawn		= m ? size(m) : {width: 0, height: 0};
 		const own		= m && (m.flags & 8 ? m.real : m), ownChannel = m && m.flags & 8 ? -3 : -2, ownSize = own ? size(own) : drawn;
-		let maskPixels: Samples | undefined;
+		let maskPixels: (() => Promise<Samples>) | undefined;
 		if (own) {
-			const relative	= own.flags & 1 ? 1 : 0;
 			this.mask = {
-				left:			own.left + (relative ? layer.left : 0),
-				top:			own.top + (relative ? layer.top : 0),
+				left:			own.left,
+				top:			own.top,
 				...ownSize,
 				default:		own.default,
 				disabled:		!!(own.flags & 2),
 				inverted:		!!(own.flags & 4),
+				unlinked:		!!(own.flags & 1) || undefined,
 				density:		m.parameters?.density,
 				feather:		m.parameters?.feather,
-				getPixels:		async () => maskPixels ?? new Uint8Array(0),
+				getPixels:		async () => maskPixels?.() ?? new Uint8Array(0),
 			};
 		}
 		this.vectorMaskDensity = m?.parameters?.vectorDensity;
@@ -766,20 +798,20 @@ export class PSDLayerImage extends LayerImage {
 		let offset = 0;
 		for (const channel of layer.channelInfo) {
 			const {width, height} = channel.id === -2 ? drawn : channel.id === -3 ? ownSize : this;
-			const pixels	= new bin.stream(imageData.subarray(offset, offset + channel.length)).read(Pixels, {width, height, depth});
-			if (channel.id === ownChannel) {
-				maskPixels = pixels.channelData;
-			} else if (channel.id > -2) {
-				this.planes[(channel.id < 0 ? MaskNames[-channel.id - 1] : planeNames[channel.id]) as PlaneName] = {
-					width, height,
-					getPixels: async _options => pixels.channelData
-				};
+			if (channel.id === ownChannel || channel.id > -2) {
+				const pixels	= new bin.stream(imageData.subarray(offset, offset + channel.length)).read(Pixels, {width, height, depth});
+				let samples: Promise<Samples> | undefined;
+				const getPixels = async () => samples ??= channelSamples(pixels, width, height, depth);
+				if (channel.id === ownChannel)	// (a mask is at the file's depth, given as bytes)
+					maskPixels = async () => toArray({plane: 'A', width, height, pixels: await getPixels()}, Uint8Array).pixels;
+				else
+					this.planes[(channel.id < 0 ? MaskNames[-channel.id - 1] : planeNames[channel.id]) as PlaneName] = {width, height, array: depthArray(depth), linear: depthLinear(depth), getPixels};
 			}
 			offset += channel.length;
 		}
 	}
 	async getPixels(options: Options): Promise<Result> {
-		const result = await getPixels(this, options);
+		const result = toArray(await getPixels(this, options), options.array);
 		// the colour channels are the layer's own; its transparency is a channel of its own, which RGBA takes alpha from
 		const mask = this.planes[MaskNames[0] as PlaneName];
 		if (mask && options.plane === 'RGBA') {
@@ -807,17 +839,26 @@ export interface PSDCompositeChannelInfo {
 	};
 };
 
+// a guide: a line across the picture at a place along one of its edges (a horizontal one at a y, a vertical one at an x), in pixels
+export interface Guide {
+	at:			number;
+	horizontal:	boolean;
+}
+
 export class PSD extends Image {
 
 	constructor(public psd: PSDSpec) {
 		const width = psd.width, height = psd.height;
 		super('2d', width, height);
 
-		const pixels	= new bin.stream(psd.body).read(Pixels, {width, height: height * psd.channels, depth: psd.depth});
+		const {depth}	= psd, pixels = new bin.stream(psd.body).read(Pixels, {width, height: height * psd.channels, depth});
 		const planeNames = Planes[psd.colorMode];
+		let samples: Promise<Samples> | undefined;
 
 		for (let i = 0; i < psd.channels; i++)
-			this.planes[i < planeNames.length ? planeNames[i] : 'A'] = {width, height, getPixels: async _options => pixels.channelData.subarray(width * height * i, width * height * (i + 1))};
+			this.planes[i < planeNames.length ? planeNames[i] : 'A'] = {width, height, array: depthArray(depth), linear: depthLinear(depth), getPixels: async () =>
+				(await (samples ??= channelSamples(pixels, width, height * psd.channels, depth))).subarray(width * height * i, width * height * (i + 1))
+			};
 
 		if (this.psd.colorModeData)
 			this.unpalette = i => [this.psd.colorModeData!.r[i], this.psd.colorModeData!.g[i], this.psd.colorModeData!.b[i]];
@@ -825,6 +866,11 @@ export class PSD extends Image {
 
 	private resource<K extends ImageResource['id']>(id: K) {
 		return this.psd.imageResources.find((r): r is Extract<ImageResource, {id: K}> => r.id === id);
+	}
+
+	// the guides the file has (from its grid and guides resource)
+	guides(): Guide[] {
+		return this.resource('GRIDGUIDES')?.guides.map(g => ({at: g.location / 32, horizontal: g.horizontal})) ?? [];
 	}
 
 	getCompositeChannelInfo(channel: number): PSDCompositeChannelInfo | undefined {
@@ -876,17 +922,13 @@ export class PSD extends Image {
 	}
 
 	async getPixels(options: Options): Promise<Result> {
-		let image = this as Image;
 		if (options.layer !== undefined) {
 			const layer = this.getLayer(options.layer);
 			if (!layer)
 				throw new Error(`Layer ${options.layer} not found`);
-			image = layer;
-		} else {
-			//const comp = Array.from({length: this.psd.channels}, (_, channel) => this.getCompositeChannelInfo(channel));
-			//console.log('Composite channels:', comp);
+			return layer.getPixels(options);
 		}
-		return getPixels(image, options, this.unpalette);
+		return toArray(await getPixels(this, options, this.unpalette), options.array);
 	}
 
 	static async load(data: Uint8Array): Promise<PSD> {
@@ -895,22 +937,32 @@ export class PSD extends Image {
 
 	// A PSD of the image as it is: its palette indices, grey or colour, with alpha if it has any. If it has layers (see
 	// Image.getLayer, and LayerInfo for how each is placed and shown) they are written too, and the image is then the
-	// merged picture of them.
+	// merged picture of them. Guides the image has (a `guides` field of Guide[]) are written as well.
+	// The image and its layers at 8 bits, 16 where the image has more than 8, or 32 (floats) where it is linear
 	static async save(image: Image, yielding: Yielder = async () => {}): Promise<Uint8Array> {
+		const layered = !!image.getLayer(0);
+		const {plane, width, height, pixels, palette} = await saveable(image, layered ? ['RGB', 'RGBA'] : ['I', 'Y', 'YA', 'RGB', 'RGBA'], {deep: true, float: true});
+		const depth = pixels instanceof Float32Array ? 32 : pixels instanceof Uint16Array ? 16 : 8;
+		const array = depth === 32 ? Float32Array : depth === 16 ? Uint16Array : Uint8Array;
+		// a channel's samples at that depth, coded: bytes in run lengths, deeper ones big-endian and zipped
+		const code = (samples: ArrayLike<number>, width: number, height: number) => depth === 8
+			? codePixelsAsync(Uint8Array.from(samples), width, height, yielding)
+			: codeDeep(samples, depth);
+
 		// The layer information of an image's layers (its getLayer(0), getLayer(1)... until there are none), bottom first
 		const records: LayerRecord[] = [];
 		const data: Uint8Array[] = [];
 		for (let index = 0, layer; (layer = image.getLayer(index)); index++) {
-			const rgba = (await layer.getPixels({plane: 'RGBA', array: Uint8Array})).pixels;
+			const rgba = depth === 32 ? (await linearPixels(layer, 'RGBA')).pixels : (await layer.getPixels({plane: 'RGBA', array})).pixels;
 
 			const {width, height} = layer;
 			const channels: {id: number, data: Uint8Array}[] = [];
 			for (const id of [-1, 0, 1, 2]) {
-				const plane = new Uint8Array(width * height);
+				const plane = new array(width * height);
 				for (let i = 0, c = id < 0 ? 3 : id; i < plane.length; i++)
 					plane[i] = rgba[i * 4 + c];
 				await yielding();
-				channels.push({id, data: await codePixelsAsync(plane, width, height, yielding)});
+				channels.push({id, data: await code(plane, width, height)});
 			}
 
 			// Its mask, which is a channel of its own, the size of the mask's rectangle; and the parameters of it and the vector mask. With
@@ -921,7 +973,10 @@ export class PSD extends Image {
 			let layerMaskData;
 			if (mask || parameters) {
 				const pixels = mask && mask.width && mask.height ? await mask.getPixels() : undefined;
-				channels.push({id: -2, data: codePixels(pixels ? Uint8Array.from(pixels) : new Uint8Array(0), pixels ? mask!.width : 0, pixels ? mask!.height : 0)});
+				const scale = sampleMax(array) / 255;
+				channels.push({id: -2, data: pixels
+					? await code(Array.from(pixels, v => v * scale), mask!.width, mask!.height)
+					: codePixels(new Uint8Array(0), 0, 0)});
 
 				layerMaskData = {
 					top:		mask?.top ?? 0,
@@ -929,7 +984,7 @@ export class PSD extends Image {
 					bottom:		(mask?.top ?? 0) + (pixels ? mask!.height : 0),
 					right:		(mask?.left ?? 0) + (pixels ? mask!.width : 0),
 					default:	mask?.default ?? 255,
-					flags:		(mask ? (mask.disabled ? 2 : 0) | (mask.inverted ? 4 : 0) : 8) | (parameters ? 16 : 0),
+					flags:		(mask ? (mask.unlinked ? 1 : 0) | (mask.disabled ? 2 : 0) | (mask.inverted ? 4 : 0) : 8) | (parameters ? 16 : 0),
 					parameters,
 					real:		undefined,
 					padding:	undefined,
@@ -961,19 +1016,22 @@ export class PSD extends Image {
 		const layerInfo = records.length ? {layers: records, imageData: bin.typedArray.concatenate(data)} : undefined;
 
 		await yielding();
-		const {plane, width, height, pixels, palette} = await saveable(image, layerInfo ? ['RGB', 'RGBA'] : ['I', 'Y', 'YA', 'RGB', 'RGBA']);
 		const channels	= pixels.length / (width * height);
-		const merged	= await codePixelsAsync(planar(pixels, channels), width, height * channels, yielding);
+		const merged	= await code(planar(pixels, channels), width, height * channels);
 		const table		= (k: number) => Uint8Array.from({length: 256}, (_, i) => palette?.[i]?.[k] ?? 0);
+		const guides	= (image as Image & {guides?: Guide[]}).guides;
 		const s = new bin.growingStream();
 		bin.write(s, PSDSpec, {
 			version:			1,
 			reserved:			new Uint8Array(6),
 			channels, height, width,
-			depth:				8,
+			depth,
 			colorMode:			plane === 'I' ? 'Indexed' : plane === 'Y' || plane === 'YA' ? 'Grayscale' : 'RGB',
 			colorModeData:		palette && {r: table(0), g: table(1), b: table(2)},
-			imageResources:		[],
+			imageResources:		guides?.length ? [{
+				signature: '8BIM', id: 'GRIDGUIDES', name: '', version: 1, gridH: 576, gridV: 576,
+				guides: guides.map(g => ({location: Math.round(g.at * 32), horizontal: g.horizontal})),
+			}] : [],
 			layerAndMaskInfo:	layerInfo && {layerInfo, globalLayerMaskInfo: undefined},
 			body:				merged,
 		});

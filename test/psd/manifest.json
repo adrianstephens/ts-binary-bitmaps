@@ -1,0 +1,218 @@
+{
+	"d8_rgb_raw": {
+		"width": 19,
+		"height": 11,
+		"channels": 3,
+		"depth": 8
+	},
+	"d8_rgba_raw": {
+		"width": 19,
+		"height": 11,
+		"channels": 4,
+		"depth": 8
+	},
+	"d8_grey_raw": {
+		"width": 19,
+		"height": 11,
+		"channels": 1,
+		"depth": 8
+	},
+	"d8_rgb_rle": {
+		"width": 19,
+		"height": 11,
+		"channels": 3,
+		"depth": 8
+	},
+	"d8_rgba_rle": {
+		"width": 19,
+		"height": 11,
+		"channels": 4,
+		"depth": 8
+	},
+	"d8_grey_rle": {
+		"width": 19,
+		"height": 11,
+		"channels": 1,
+		"depth": 8
+	},
+	"d8_rgb_zip": {
+		"width": 19,
+		"height": 11,
+		"channels": 3,
+		"depth": 8
+	},
+	"d8_rgba_zip": {
+		"width": 19,
+		"height": 11,
+		"channels": 4,
+		"depth": 8
+	},
+	"d8_grey_zip": {
+		"width": 19,
+		"height": 11,
+		"channels": 1,
+		"depth": 8
+	},
+	"d8_rgb_zippred": {
+		"width": 19,
+		"height": 11,
+		"channels": 3,
+		"depth": 8
+	},
+	"d8_rgba_zippred": {
+		"width": 19,
+		"height": 11,
+		"channels": 4,
+		"depth": 8
+	},
+	"d8_grey_zippred": {
+		"width": 19,
+		"height": 11,
+		"channels": 1,
+		"depth": 8
+	},
+	"d16_rgb_raw": {
+		"width": 19,
+		"height": 11,
+		"channels": 3,
+		"depth": 16
+	},
+	"d16_rgba_raw": {
+		"width": 19,
+		"height": 11,
+		"channels": 4,
+		"depth": 16
+	},
+	"d16_grey_raw": {
+		"width": 19,
+		"height": 11,
+		"channels": 1,
+		"depth": 16
+	},
+	"d16_rgb_rle": {
+		"width": 19,
+		"height": 11,
+		"channels": 3,
+		"depth": 16
+	},
+	"d16_rgba_rle": {
+		"width": 19,
+		"height": 11,
+		"channels": 4,
+		"depth": 16
+	},
+	"d16_grey_rle": {
+		"width": 19,
+		"height": 11,
+		"channels": 1,
+		"depth": 16
+	},
+	"d16_rgb_zip": {
+		"width": 19,
+		"height": 11,
+		"channels": 3,
+		"depth": 16
+	},
+	"d16_rgba_zip": {
+		"width": 19,
+		"height": 11,
+		"channels": 4,
+		"depth": 16
+	},
+	"d16_grey_zip": {
+		"width": 19,
+		"height": 11,
+		"channels": 1,
+		"depth": 16
+	},
+	"d16_rgb_zippred": {
+		"width": 19,
+		"height": 11,
+		"channels": 3,
+		"depth": 16
+	},
+	"d16_rgba_zippred": {
+		"width": 19,
+		"height": 11,
+		"channels": 4,
+		"depth": 16
+	},
+	"d16_grey_zippred": {
+		"width": 19,
+		"height": 11,
+		"channels": 1,
+		"depth": 16
+	},
+	"d32_rgb_raw": {
+		"width": 19,
+		"height": 11,
+		"channels": 3,
+		"depth": 32
+	},
+	"d32_rgba_raw": {
+		"width": 19,
+		"height": 11,
+		"channels": 4,
+		"depth": 32
+	},
+	"d32_grey_raw": {
+		"width": 19,
+		"height": 11,
+		"channels": 1,
+		"depth": 32
+	},
+	"d32_rgb_rle": {
+		"width": 19,
+		"height": 11,
+		"channels": 3,
+		"depth": 32
+	},
+	"d32_rgba_rle": {
+		"width": 19,
+		"height": 11,
+		"channels": 4,
+		"depth": 32
+	},
+	"d32_grey_rle": {
+		"width": 19,
+		"height": 11,
+		"channels": 1,
+		"depth": 32
+	},
+	"d32_rgb_zip": {
+		"width": 19,
+		"height": 11,
+		"channels": 3,
+		"depth": 32
+	},
+	"d32_rgba_zip": {
+		"width": 19,
+		"height": 11,
+		"channels": 4,
+		"depth": 32
+	},
+	"d32_grey_zip": {
+		"width": 19,
+		"height": 11,
+		"channels": 1,
+		"depth": 32
+	},
+	"d32_rgb_zippred": {
+		"width": 19,
+		"height": 11,
+		"channels": 3,
+		"depth": 32
+	},
+	"d32_rgba_zippred": {
+		"width": 19,
+		"height": 11,
+		"channels": 4,
+		"depth": 32
+	},
+	"d32_grey_zippred": {
+		"width": 19,
+		"height": 11,
+		"channels": 1,
+		"depth": 32
+	}
+}
