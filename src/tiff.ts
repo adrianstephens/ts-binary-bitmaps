@@ -347,6 +347,7 @@ export class TIFF extends Image {
 	constructor(data: Uint8Array, tags: Tags, be: boolean) {
 		const width = tags.ImageWidth, height = tags.ImageLength;
 		super('2d', width, height);
+		this.orientation = tags.Orientation === TIFFOrientation.TopLeft ? undefined : tags.Orientation;
 
 		const colorMap			= tags.ColorMap;
 		if (colorMap) {

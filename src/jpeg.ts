@@ -1,4 +1,5 @@
 import * as bin from '@isopodlabs/binary';
+import {exifOrientation} from './exif.js';
 import {Image, PlaneName, clamp8, saveable} from './common.js';
 
 const u8 = bin.UINT8;
@@ -504,7 +505,15 @@ export class JPEG extends Image {
 		if (!sof)
 			throw new Error('JPEG missing SOF0');
 
-		return new JPEG(sof);
+		const jpeg = new JPEG(sof);
+		for (const s of segments) {
+			if (s.marker === JPEGMarker.APP1 && 'data' in s) {
+				jpeg.orientation = exifOrientation(s.data);
+				if (jpeg.orientation)
+					break;
+			}
+		}
+		return jpeg;
 	}
 
 	// A baseline JPEG of the image's grey or colour (alpha is dropped) at `quality` (1 to 100), with Huffman tables made

@@ -1,4 +1,5 @@
 import * as bin from '@isopodlabs/binary';
+import {exifOrientation} from './exif.js';
 import {Image, Options, PlaneName, Samples, SamplesConstructor, sampleMax, saveable} from './common.js';
 
 const u8 = bin.UINT8;
@@ -64,6 +65,7 @@ const PNGChunk = {
 		IEND: {},
 		tEXt: { text:	bin.RemainingString() },
 		gAMA: { gamma:	bin.as(u32be, v => v / 100000) },
+		eXIf: { data:	bin.Remainder },
 		tIME: { year: u16be, month: u8, day: u8, hour: u8, minute: u8, second: u8 },
 		// a palette's alpha per entry, or for grey and rgb the one colour that is transparent: which depends on the
 		// colour type, so it is kept as bytes and read by load()
@@ -354,7 +356,10 @@ export class PNG extends Image {
 
 		const plte = png.chunks.find(c => c.type === 'PLTE')?.palette;
 		const trns = png.chunks.find(c => c.type === 'tRNS');
-		return new PNG(ihdr, pixels, plte && paletteOf(plte, ihdr.colorType === 3 ? trns?.data : undefined));
+		const image = new PNG(ihdr, pixels, plte && paletteOf(plte, ihdr.colorType === 3 ? trns?.data : undefined));
+		const exif = png.chunks.find(c => c.type === 'eXIf');
+		image.orientation = exif?.data && exifOrientation(exif.data);
+		return image;
 	}
 
 	// A PNG of the image as it is: its palette indices, grey or colour, with alpha if it has any, and 16 bits a sample

@@ -4,21 +4,11 @@ import * as bin from '@isopodlabs/binary';
 // helpers
 //-----------------------------------------------------------------------------
 
-export type CancelablePromise<T> = Promise<T> & {cancel(): void};
-export type Cancel	= () => boolean;
-export type Yielder	= () => Promise<void>;
-
-export function Yielder(maxTime = 15, cancel: Cancel = () => false) {
-	let last = Date.now();
-	const setImmediate = (globalThis as {setImmediate?: (f: () => void) => unknown}).setImmediate ?? (f => setTimeout(f, 0));
-	return async () => {
-		if (Date.now() - last > maxTime) {
-			if (cancel())
-				throw new Error('cancelled');
-			await new Promise<void>(resolve => setImmediate(resolve));
-			last = Date.now();
-		}
-	};
+/** How long work reports and is cancelled: the same shape as @isopodlabs/utilities/progress's Progress, declared here so this package
+ *  needs nothing of utilities. Called now and then, it may hand the thread back, and throws (an AbortError) once the work is cancelled. */
+export interface Progress {
+	(fraction?: number, stage?: string): Promise<void>;
+	readonly signal?: AbortSignal;
 }
 
 export function clamp8(x: number) {
@@ -327,6 +317,7 @@ export class Image {
 	depth?:		number;
 	unpalette?:	(i: number) => [number, number, number];
 	colour?:	YCbCrColour;	// how its Y, Cb and Cr planes are made RGB, if not as JPEG's are
+	orientation?: number;	// 1 to 8, as EXIF's Orientation has it, if its file says: its pixels are as stored, and are to be shown turned or flipped by it (1 is as they are)
 	
 	constructor(
 		public type: 	Type,
@@ -377,6 +368,9 @@ export class LayerImage extends Image {
 	mask?:		LayerMask;
 	vectorMaskDensity?:	number;		// 0..255, as a mask's: for the vector mask, which (if a PSD's) is in its blocks
 	vectorMaskFeather?:	number;
+	// how near each of its pixels looks, one float each, from 0 (the farthest) to 1 (the nearest), over the layer's own rectangle (a PSD keeps it
+	// as a channel of the layer, id 3, at the file's depth)
+	nearness?:	{getPixels(): Promise<Float32Array>};
 	name?:		string;
 	left?:		number;		// of its top left pixel, on the canvas (default 0)
 	top?:		number;

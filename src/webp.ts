@@ -1,4 +1,5 @@
 import * as bin from '@isopodlabs/binary';
+import {exifOrientation} from './exif.js';
 import {Image, Options, Result, saveable, clamp8, toArray} from './common.js';
 import * as vp8 from './vp8.js';
 
@@ -42,6 +43,9 @@ const WebPChunk = {
 			data:		bin.Remainder,
 		},
 		'VP8 ': {
+			data:		bin.Remainder,
+		},
+		EXIF: {
 			data:		bin.Remainder,
 		},
 		VP8L: {
@@ -777,6 +781,13 @@ export class WebP extends Image {
 
 	static load(data: Uint8Array): WebP {
 		const {chunks} = bin.read(new bin.stream(data), WebPSpec).body;
+		const exif = chunks.find(c => c.type === 'EXIF');
+		const webp = WebP.decode(chunks);
+		webp.orientation = exif?.data && exifOrientation(exif.data);
+		return webp;
+	}
+
+	private static decode(chunks: WebPChunk[]): WebP {
 		const vp8x = chunks.find(c => c.type === 'VP8X');
 		if (vp8x?.flags.animation) {
 			const {width, height} = vp8x;
