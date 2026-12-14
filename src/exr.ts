@@ -481,12 +481,12 @@ export class EXR extends Image {
 		for (const [as, name] of Object.entries(pick))
 			planes[as as PlaneName] = plane(name);
 		const image = new EXR('2d', width, height, planes);
-		image.channels	= channels.map(c => c.name);
+		image.channelNames	= channels.map(c => c.name);
 		image.float		= channels.some(c => c.type === FLOAT && Object.values(pick).includes(c.name));
 		return image;
 	}
 
-	channels: string[] = [];	// all it has, of which the planes are some
+	channelNames: string[] = [];	// all it has, of which the planes are some
 	float = false;				// some of those are 32-bit floats (not halves), which saving can keep
 
 	// The image as linear floats (taken from sRGB unless linear already) in scanlines of 16, ZIP compressed: half channels,

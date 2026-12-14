@@ -313,9 +313,22 @@ export interface HeifConversion {
 	fixed?:		[number, number, number, number];
 }
 
+// A channel a picture keeps beside its colour and its transparency: for itself (an alpha channel: a selection saved, a depth map), or as an
+// ink it is printed with (a spot colour). One value a pixel, as big as the picture: how selected the pixel is, or how much of the ink it
+// has (the array's most for all of it), whichever way round its file keeps it.
+export interface Channel {
+	name:		string;
+	spot?:		boolean;		// an ink, not a selection
+	colour?:	[number, number, number];	// 0..1, red, green and blue: what it is shown in over the picture (a spot colour's ink)
+	opacity?:	number;			// 0..1: how solidly it is shown (a spot colour's solidity)
+	inverted?:	boolean;		// (an alpha channel) its colour shows what is selected, not what is not, as it is seen on its own: dark where selected
+	getPixels(array?: SamplesConstructor): Promise<Samples>;	// (bytes by default, as an image's are)
+}
+
 export class Image {
 	depth?:		number;
 	unpalette?:	(i: number) => [number, number, number];
+	channels?:	Channel[];		// those it keeps beside its colour and transparency (see Channel)
 	colour?:	YCbCrColour;	// how its Y, Cb and Cr planes are made RGB, if not as JPEG's are
 	orientation?: number;	// 1 to 8, as EXIF's Orientation has it, if its file says: its pixels are as stored, and are to be shown turned or flipped by it (1 is as they are)
 	

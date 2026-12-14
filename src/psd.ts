@@ -1,5 +1,5 @@
 import * as bin from '@isopodlabs/binary';
-import {Image, LayerImage, Options, Result, PlaneName, Samples, getPixels, saveable, sampleMax, readSamples, unpredict, toArray, linearPixels, rleEncode, rleDecode, type Progress} from './common.js';
+import {Image, LayerImage, Channel, Options, Result, PlaneName, Samples, getPixels, saveable, sampleMax, readSamples, unpredict, toArray, linearPixels, ownPlane, rleEncode, rleDecode, type Progress} from './common.js';
 
 const u8	= bin.UINT8;
 const u16	= bin.UINT16_BE;
@@ -50,9 +50,10 @@ const MaskFlags = {
 	realUserMask:	1 << 2,
 } as const;
 
+// what an extra channel's colour shows over the picture: what is selected (which it keeps dark), what is not (the default), or a spot colour's ink
 const DisplayInfoKind = bin.as(u8, bin.EnumString({
-	alpha: 0,
-	visible: 1,
+	selected: 0,
+	masked: 1,
 	spot: 2,
 } as const));
 
@@ -728,7 +729,9 @@ const PSDSpec = {
 	
 	layerAndMaskInfo: 		bin.Size(u32, {
 		layerInfo:			bin.Size(u32, {
-			layers:		bin.Array(bin.as(i16, v => Math.abs(v)), LayerRecord),
+			// the number of layers, negative when the merged picture's first extra channel is its transparency
+			count:		i16,
+			layers:		bin.Array(s => Math.abs(s.obj.count), LayerRecord),
 			// every layer's channels, one after another; the layer information is an even number of bytes, so on writing
 			// this is padded to make it so (counting from the layer count, where the layer information starts)
 			imageData:	bin.as(bin.Remainder, {
@@ -801,7 +804,7 @@ export class PSDLayerImage extends LayerImage {
 		this.vectorMaskFeather = m?.parameters?.vectorFeather;
 
 		const depth		= psd.psd.depth;
-		const planeNames = Object.keys(psd.planes);
+		const planeNames = Planes[psd.psd.colorMode];
 		let offset = 0;
 		for (const channel of layer.channelInfo) {
 			const {width, height} = channel.id === -2 ? drawn : channel.id === -3 ? ownSize : this;
@@ -860,6 +863,8 @@ export interface Guide {
 }
 
 export class PSD extends Image {
+	// which of its channels is the transparency of the merged picture (its plane A), if one is
+	transparency?: number;
 
 	constructor(public psd: PSDSpec) {
 		const width = psd.width, height = psd.height;
@@ -868,11 +873,41 @@ export class PSD extends Image {
 		const {depth}	= psd, pixels = new bin.stream(psd.body).read(Pixels, {width, height: height * psd.channels, depth});
 		const planeNames = Planes[psd.colorMode];
 		let samples: Promise<Samples> | undefined;
+		const channel = (i: number) => async () => (await (samples ??= channelSamples(pixels, width, height * psd.channels, depth))).subarray(width * height * i, width * height * (i + 1));
 
-		for (let i = 0; i < psd.channels; i++)
-			this.planes[i < planeNames.length ? planeNames[i] : 'A'] = {width, height, array: depthArray(depth), linear: depthLinear(depth), getPixels: async () =>
-				(await (samples ??= channelSamples(pixels, width, height * psd.channels, depth))).subarray(width * height * i, width * height * (i + 1))
-			};
+		for (let i = 0; i < planeNames.length && i < psd.channels; i++)
+			this.planes[planeNames[i]] = {width, height, array: depthArray(depth), linear: depthLinear(depth), getPixels: channel(i)};
+
+		// The channels after the colour ones: the first is the picture's transparency when the layer count says so (it is negative, as
+		// Photoshop writes it), or when the file names none of them (as writers that keep no channels of their own write transparency);
+		// the rest are channels it keeps (see Channel), whose colour shows how selected a pixel is, or how much ink it has
+		const named		= this.resource('UNICODEALPHANAMES') ?? this.resource('ALPHANAMES');
+		const display	= (this.resource('DISPLAYINFO2') ?? this.resource('DISPLAYINFO'))?.records;
+		const first		= planeNames.length;
+		this.transparency = first < psd.channels && ((psd.layerAndMaskInfo?.layerInfo?.count ?? 0) < 0 || !named) ? first : undefined;
+		if (this.transparency !== undefined)
+			this.planes.A = {width, height, array: depthArray(depth), linear: depthLinear(depth), getPixels: channel(first)};
+
+		const kept: Channel[] = [];
+		for (let i = first + (this.transparency !== undefined ? 1 : 0); i < psd.channels; i++) {
+			const k = i - first, shown = display?.[k];
+			// (Photoshop keeps a channel as it shows it alone, grey: so dark where selected when its colour shows what is, and dark where there is ink)
+			const flipped = shown?.kind === 'selected' || shown?.kind === 'spot';
+			kept.push({
+				name:		named?.names?.[k] ?? `Alpha ${kept.length + 1}`,
+				spot:		shown?.kind === 'spot' || undefined,
+				colour:		shown && shown.colorSpace === 0 ? [shown.colorComponents[0] / 65535, shown.colorComponents[1] / 65535, shown.colorComponents[2] / 65535] : undefined,
+				opacity:	shown && shown.opacity / 100,
+				inverted:	shown?.kind === 'selected' || undefined,
+				getPixels:	async (array = Uint8Array) => {
+					const values = await channel(i)(), max = sampleMax(values);
+					const amounts = flipped ? values.map(v => max - v) : values;
+					return toArray({plane: 'A', width, height, pixels: amounts}, array).pixels;
+				},
+			});
+		}
+		if (kept.length)
+			this.channels = kept;
 
 		if (this.psd.colorModeData)
 			this.unpalette = i => [this.psd.colorModeData!.r[i], this.psd.colorModeData!.g[i], this.psd.colorModeData!.b[i]];
@@ -901,7 +936,7 @@ export class PSD extends Image {
 		const display		= (this.resource('DISPLAYINFO2') ?? this.resource('DISPLAYINFO'))?.records?.[extraIndex];
 
 		return {
-			kind:				isQuickMask ? 'quickMask' : display?.kind ?? 'extra',
+			kind:				channel === this.transparency ? 'transparency' : isQuickMask ? 'quickMask' : display?.kind ?? 'extra',
 			name:				(this.resource('UNICODEALPHANAMES') ??  this.resource('ALPHANAMES'))?.names?.[extraIndex],
 			alphaIdentifier:	this.resource('ALPHAIDENT')?.identifiers?.[extraIndex],
 			displayInfo:		display,
@@ -957,7 +992,12 @@ export class PSD extends Image {
 		let layers = 0;
 		while (image.getLayer(layers))
 			layers++;
-		const layered = layers > 0;
+		// (a picture with transparency and channels of its own is written as one layer, as Photoshop has it: in a file of no layers it takes the
+		// transparency for one of the channels)
+		const kept		= image.channels ?? [];
+		const alone		= !layers && kept.length > 0 && ownPlane(image).endsWith('A');
+		const list		= alone ? [image as LayerImage] : Array.from({length: layers}, (_, i) => image.getLayer(i)!);
+		const layered	= list.length > 0;
 		const {plane, width, height, pixels, palette} = await saveable(image, layered ? ['RGB', 'RGBA'] : ['I', 'Y', 'YA', 'RGB', 'RGBA'], {deep: true, float: true});
 		const depth = pixels instanceof Float32Array ? 32 : pixels instanceof Uint16Array ? 16 : 8;
 		const array = depth === 32 ? Float32Array : depth === 16 ? Uint16Array : Uint8Array;
@@ -969,8 +1009,8 @@ export class PSD extends Image {
 		// The layer information of an image's layers (its getLayer(0), getLayer(1)... until there are none), bottom first
 		const records: LayerRecord[] = [];
 		const data: Uint8Array[] = [];
-		for (let index = 0, layer; (layer = image.getLayer(index)); index++) {
-			await progress?.(index / (layers + 1));
+		for (const [index, layer] of list.entries()) {
+			await progress?.(index / (list.length + 1));
 			const rgba = depth === 32 ? (await linearPixels(layer, 'RGBA')).pixels : (await layer.getPixels({plane: 'RGBA', array})).pixels;
 
 			const {width, height} = layer;
@@ -1040,11 +1080,30 @@ export class PSD extends Image {
 			data.push(...channels.map(c => c.data));
 		}
 
-		const layerInfo = records.length ? {layers: records, imageData: bin.typedArray.concatenate(data)} : undefined;
+		// (the merged picture's transparency, in a file of layers, is said to be by a negative count)
+		const transparent	= layered && plane === 'RGBA';
+		const layerInfo		= records.length ? {count: transparent ? -records.length : records.length, layers: records, imageData: bin.typedArray.concatenate(data)} : undefined;
 
-		await progress?.(layers / (layers + 1));
-		const channels	= pixels.length / (width * height);
-		const merged	= await code(planar(pixels, channels), width, height * channels);
+		await progress?.(list.length / (list.length + 1));
+		// the merged picture's channels, and after them those it keeps, as deep (each as Photoshop keeps it: as it shows it alone, grey)
+		const own		= pixels.length / (width * height), max = sampleMax(array);
+		const planes	= planar(pixels, own);
+		const extra		= await Promise.all(kept.map(async c => {
+			const values = await c.getPixels(array), flipped = c.spot || c.inverted;
+			return flipped ? values.map(v => max - v) : values;
+		}));
+		const channels	= own + extra.length;
+		const all		= new array(width * height * channels);
+		all.set(planes);
+		extra.forEach((values, i) => all.set(values, (own + i) * width * height));
+		const merged	= await code(all, width, height * channels);
+
+		// What the channels after the colour ones are called and how each is shown: the transparency first (if it is said to be), and those kept
+		const named = [
+			...transparent ? [{name: 'Transparency', id: 0, kind: 'masked' as const, colour: [1, 0, 0], opacity: 1}] : [],
+			...kept.map((c, i) => ({name: c.name, id: 10 + i, kind: c.spot ? 'spot' as const : c.inverted ? 'selected' as const : 'masked' as const, colour: c.colour ?? [1, 0, 0], opacity: c.opacity ?? 0.5})),
+		];
+		const resource = <T>(id: string, value: T) => ({signature: '8BIM', id, name: '', ...value});
 		const table		= (k: number) => Uint8Array.from({length: 256}, (_, i) => palette?.[i]?.[k] ?? 0);
 		const guides	= (image as Image & {guides?: Guide[]}).guides;
 		const s = new bin.growingStream();
@@ -1055,10 +1114,19 @@ export class PSD extends Image {
 			depth,
 			colorMode:			plane === 'I' ? 'Indexed' : plane === 'Y' || plane === 'YA' ? 'Grayscale' : 'RGB',
 			colorModeData:		palette && {r: table(0), g: table(1), b: table(2)},
-			imageResources:		guides?.length ? [{
-				signature: '8BIM', id: 'GRIDGUIDES', name: '', version: 1, gridH: 576, gridV: 576,
-				guides: guides.map(g => ({location: Math.round(g.at * 32), horizontal: g.horizontal})),
-			}] : [],
+			imageResources:		[
+				...guides?.length ? [resource('GRIDGUIDES', {version: 1, gridH: 576, gridV: 576,
+					guides: guides.map(g => ({location: Math.round(g.at * 32), horizontal: g.horizontal})),
+				})] : [],
+				...named.length ? [
+					resource('ALPHANAMES', {names: named.map(n => n.name)}),
+					resource('UNICODEALPHANAMES', {names: named.map(n => n.name)}),
+					resource('ALPHAIDENT', {identifiers: named.map(n => n.id)}),
+					resource('DISPLAYINFO2', {version: 1, records: named.map(n => ({
+						colorSpace: 0, colorComponents: [...n.colour.map(v => Math.round(Math.max(0, Math.min(1, v)) * 65535)), 0], opacity: Math.round(n.opacity * 100), kind: n.kind,
+					}))}),
+				] : [],
+			] as ImageResource[],
 			layerAndMaskInfo:	layerInfo && {layerInfo, globalLayerMaskInfo: undefined},
 			body:				merged,
 		});

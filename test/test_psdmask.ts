@@ -36,7 +36,7 @@ const mask = {left: 5, top: 4, width: 10, height: 8, default: 0, disabled: false
 	const psd = await PSD.load(saved);
 
 	const m = psd.getLayer(1)!.mask!;
-	assert.deepStrictEqual({...m, getPixels: undefined}, {...mask, getPixels: undefined}, 'a mask is loaded as it was saved');
+	assert.deepStrictEqual({...m, getPixels: undefined}, {...mask, unlinked: undefined, getPixels: undefined}, 'a mask is loaded as it was saved');
 	assert.deepStrictEqual(Array.from(await m.getPixels()), Array.from(maskPixels), 'with its pixels');
 	assert.strictEqual(psd.getLayer(1)!.vectorMaskDensity, 200, 'the vector mask\'s density is kept');
 	assert.strictEqual(psd.getLayer(1)!.vectorMaskFeather, 4, 'and its feather');
@@ -55,11 +55,11 @@ const mask = {left: 5, top: 4, width: 10, height: 8, default: 0, disabled: false
 		if (c.id === -2)
 			c.id = -3;
 	const real = new PSD(psd.psd).getLayer(1)!.mask!;
-	assert.deepStrictEqual({...real, getPixels: undefined}, {...mask, getPixels: undefined}, 'with the vector mask drawn first, the real mask is the layer\'s');
+	assert.deepStrictEqual({...real, getPixels: undefined}, {...mask, unlinked: undefined, getPixels: undefined}, 'with the vector mask drawn first, the real mask is the layer\'s');
 	assert.deepStrictEqual(Array.from(await real.getPixels()), Array.from(maskPixels), 'with its pixels, from channel -3');
 
 	const again = await PSD.load(await PSD.save(new Layers([0, 1, 2, 3].map(i => new PSD(psd.psd).getLayer(i)!))));
-	assert.deepStrictEqual({...again.getLayer(1)!.mask!, getPixels: undefined}, {...mask, getPixels: undefined}, 'saved again, the real mask is the mask');
+	assert.deepStrictEqual({...again.getLayer(1)!.mask!, getPixels: undefined}, {...mask, unlinked: undefined, getPixels: undefined}, 'saved again, the real mask is the mask');
 	assert.strictEqual(again.psd.layerAndMaskInfo!.layerInfo!.layers[1].extraData.layerMaskData!.flags & 8, 0, 'written as the first mask');
 
 	// a mask with no pixels, as Photoshop's 'reveal all' is

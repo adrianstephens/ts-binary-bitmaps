@@ -7,6 +7,7 @@ let customPlugin = await maybeImport('../eslint-custom.mjs');
 // @ts-check
 
 export default tslint.config(
+	{ ignores: ["dist/**", "esm/**"] },	// built output, not source
 	eslint.configs.recommended,
 	...tslint.configs.recommended,
 	...tslint.configs.stylistic,
